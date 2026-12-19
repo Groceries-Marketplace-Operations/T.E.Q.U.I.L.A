@@ -1,6 +1,8 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import { Prisma } from '@prisma/client';
 import { AutoTurnOffCoordinator } from '../src/integrations/auto-turn-off.processor';
+import { AutoTurnOffShopProcessor } from '../src/integrations/auto-turn-off-shop.processor';
 import { STOCK_REQUEST_COOLDOWN_MS, waitForShopStockSlot } from '../src/integrations/auto-turn-off-stock-limiter';
 
 test('stock requests to the same shop are separated by the Redis cooldown', async () => {
@@ -69,4 +71,82 @@ test('coordinator queues all mapped shops in batches instead of one at a time', 
   const queuedIds = batches.flat().map(job => job.data.shopExecutionId);
   assert.equal(new Set(queuedIds).size, 205);
   assert.deepEqual(new Set(queuedIds), new Set(createdShops.map(shop => shop.id)));
+});
+
+test('a shop worker only loads its own target and checks for remaining work without a recount', async () => {
+  let checks = 0;
+  const db = {
+    autoTurnOffShopExecution: {
+      updateMany: async () => ({ count: 1 }),
+      findUnique: async ({ select }: Prisma.AutoTurnOffShopExecutionFindUniqueArgs) => {
+        if (select?.executionId) return { executionId: 'run' };
+        const rule = (select?.execution as Prisma.AutoTurnOffExecutionDefaultArgs).select?.rule;
+        const fields = (rule as Prisma.AutoTurnOffRuleDefaultArgs).select;
+        assert.ok(fields?.upcs && fields.stockEndpoint && fields.brand);
+        assert.ok(!fields.shopIds && !fields.resolvedShopIds);
+        return {
+          id: 'shop-run', shopId: 'store', appShopId: null,
+          execution: { id: 'run', rule: { brand: { application: null }, upcs: ['001'] } },
+        };
+      },
+    },
+    $executeRaw: async () => 1,
+    $queryRaw: async (query: Prisma.Sql) => {
+      checks++;
+      assert.deepEqual(query.values, ['run']);
+      assert.match(query.text, /EXISTS/i);
+      assert.doesNotMatch(query.text, /COUNT\s*\(/i);
+      return [{ phase: 'local' }];
+    },
+  };
+  const processor = new AutoTurnOffShopProcessor(db as never, {} as never, {} as never, {} as never, {} as never);
+  await processor.process({ data: { phase: 'local', shopExecutionId: 'shop-run' } } as never);
+  assert.equal(checks, 1);
+});
+
+test('advance skips inactive executions and rechecks local work after resolving deferred shops', async () => {
+  const phases = [[], [{ phase: 'resolve' }], [{ phase: 'local' }]];
+  const db = { $queryRaw: async () => phases.shift() };
+  const processor = new AutoTurnOffShopProcessor(db as never, {} as never, {} as never, {} as never, {} as never);
+  const resolved: string[] = [];
+  (processor as any).resolveDeferredShops = async (id: string) => { resolved.push(id); };
+  await processor.process({ data: { phase: 'advance', executionId: 'cancelled' } } as never);
+  await processor.process({ data: { phase: 'advance', executionId: 'run' } } as never);
+  assert.deepEqual(resolved, ['run']);
+  assert.equal(phases.length, 0);
+});
+
+test('concurrent advances finalize once and notify once when all shops have finished', async () => {
+  let finalized = false;
+  let notifications = 0;
+  const db = {
+    $queryRaw: async () => [{ phase: 'finish' }],
+    autoTurnOffShopExecution: { findFirst: async () => null },
+    autoTurnOffExecution: {
+      findUnique: async () => ({
+        status: 'running', progressTotal: 8, totalShops: 2,
+        pool: { webhookId: 'hook' }, rule: { brand: {} },
+        shops: [
+          { status: 'done', itemsSucceeded: 2, itemsFailed: 0 },
+          { status: 'failed', itemsSucceeded: 0, itemsFailed: 2 },
+        ],
+      }),
+      updateMany: async ({ where, data }: any) => {
+        assert.deepEqual(where, { id: 'run', status: 'running' });
+        assert.equal(data.status, 'partial_success');
+        assert.equal(data.shopsSucceeded, 1);
+        assert.equal(data.shopsFailed, 1);
+        assert.equal(data.progressCurrent, 8);
+        assert.equal(data.progressPercent, 100);
+        if (finalized) return { count: 0 };
+        finalized = true;
+        return { count: 1 };
+      },
+    },
+  };
+  const webhooks = { sendToWebhook: async () => { notifications++; } };
+  const processor = new AutoTurnOffShopProcessor(db as never, {} as never, webhooks as never, {} as never, {} as never);
+  const advance = () => processor.process({ data: { phase: 'advance', executionId: 'run' } } as never);
+  await Promise.all([advance(), advance()]);
+  assert.equal(notifications, 1);
 });

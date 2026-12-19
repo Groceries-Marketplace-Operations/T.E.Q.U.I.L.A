@@ -26,24 +26,32 @@ type WorkerJobData =
   | { shopExecutionId: string; phase: ShopPhase }
   | { executionId: string; phase: 'advance' };
 
-type ShopTarget = Prisma.AutoTurnOffShopExecutionGetPayload<{
-  include: {
-    execution: {
-      include: {
-        pool: true;
-        rule: {
-          include: {
-            brand: {
-              include: {
-                application: { select: { id: true; appId: true; appSecret: true } };
-              };
-            };
-          };
-        };
-      };
-    };
-  };
-}>;
+// Avoid reloading the entire shop list and resolution map for every single shop.
+const shopTargetSelect = {
+  id: true,
+  shopId: true,
+  appShopId: true,
+  execution: {
+    select: {
+      id: true,
+      trigger: true,
+      rule: {
+        select: {
+          brandId: true,
+          stockEndpoint: true,
+          stockValue: true,
+          createdAt: true,
+          upcs: true,
+          brand: {
+            select: { application: { select: { id: true, appId: true, appSecret: true } } },
+          },
+        },
+      },
+    },
+  },
+} satisfies Prisma.AutoTurnOffShopExecutionSelect;
+
+type ShopTarget = Prisma.AutoTurnOffShopExecutionGetPayload<{ select: typeof shopTargetSelect }>;
 
 @Injectable()
 @Processor('auto-turn-off-shop', { concurrency: 6 })
@@ -83,18 +91,7 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
 
     const target = await this.prisma.autoTurnOffShopExecution.findUnique({
       where: { id: shopExecutionId },
-      include: {
-        execution: {
-          include: {
-            pool: true,
-            rule: {
-              include: {
-                brand: { include: { application: { select: { id: true, appId: true, appSecret: true } } } },
-              },
-            },
-          },
-        },
-      },
+      select: shopTargetSelect,
     });
     if (!target) return;
 
@@ -472,27 +469,31 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
   }
 
   private async continuePipeline(executionId: string): Promise<void> {
-    const execution = await this.prisma.autoTurnOffExecution.findUnique({
-      where: { id: executionId },
-      select: { status: true },
-    });
-    if (execution?.status !== 'running') return;
-
-    const localWorkRemaining = await this.prisma.autoTurnOffShopExecution.count({
-      where: {
-        executionId,
-        OR: [
-          { status: 'running' },
-          { status: 'pending', currentStep: { in: ['queued_local', 'queued_resolved'] } },
-        ],
-      },
-    });
-    if (localWorkRemaining > 0) return;
-
-    const unresolvedCount = await this.prisma.autoTurnOffShopExecution.count({
-      where: { executionId, status: 'pending', currentStep: 'waiting_shop_resolution' },
-    });
-    if (unresolvedCount > 0) {
+    // Use one snapshot across pending -> running transitions. Each probe can
+    // stop at the first match on (execution_id, status), even in large runs.
+    const [pipeline] = await this.prisma.$queryRaw<Array<{ phase: 'local' | 'resolve' | 'finish' }>>(Prisma.sql`
+      SELECT CASE
+        WHEN EXISTS (
+          SELECT 1 FROM "auto_turn_off_shop_execution" s
+          WHERE s.execution_id = e.id AND s.status = 'running'
+        ) THEN 'local'
+        WHEN EXISTS (
+          SELECT 1 FROM "auto_turn_off_shop_execution" s
+          WHERE s.execution_id = e.id AND s.status = 'pending'
+            AND s.current_step IN ('queued_local', 'queued_resolved')
+        ) THEN 'local'
+        WHEN EXISTS (
+          SELECT 1 FROM "auto_turn_off_shop_execution" s
+          WHERE s.execution_id = e.id AND s.status = 'pending'
+            AND s.current_step = 'waiting_shop_resolution'
+        ) THEN 'resolve'
+        ELSE 'finish'
+      END AS phase
+      FROM "auto_turn_off_execution" e
+      WHERE e.id = ${executionId}::uuid AND e.status = 'running'
+    `);
+    if (!pipeline || pipeline.phase === 'local') return;
+    if (pipeline.phase === 'resolve') {
       await this.resolveDeferredShops(executionId);
       await this.continuePipeline(executionId);
       return;

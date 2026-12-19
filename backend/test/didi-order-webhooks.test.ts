@@ -251,6 +251,8 @@ interface ExistingEvent {
   startedAt: Date;
   acceptedAt?: Date | null;
   failedAt?: Date | null;
+  remoteHttpStatus?: number | null;
+  remoteErrno?: number | null;
   acceptedCount?: number;
   confirmationCalls?: number;
   profitMxn?: Prisma.Decimal | null;
@@ -456,6 +458,12 @@ function receiver(options: {
           ...existing,
           status: nextStatus,
           startedAt: new Date(),
+          ...(typeof input.data.remoteErrno === 'number' || input.data.remoteErrno === null
+            ? { remoteErrno: input.data.remoteErrno }
+            : {}),
+          ...(typeof input.data.remoteHttpStatus === 'number' || input.data.remoteHttpStatus === null
+            ? { remoteHttpStatus: input.data.remoteHttpStatus }
+            : {}),
           ...(input.data.failedAt instanceof Date || input.data.failedAt === null
             ? { failedAt: input.data.failedAt }
             : {}),
@@ -1420,6 +1428,111 @@ test('an explicit payload-candidate confirmation rejection falls back to the loc
   assert.equal(subject.currentEvent()?.confirmationCalls, 1);
   assert.ok(subject.updates.some(update =>
     update.shopResolutionSource === DidiOrderWebhookShopResolutionSource.local));
+});
+
+test('Shopper mode is acknowledged once without fallback and every copy still reaches forwarding', async () => {
+  const copies: Buffer[] = [];
+  const published: string[] = [];
+  const subject = receiver({
+    automaticSecond: true,
+    orderForwarding: {
+      persist: async input => { copies.push(input.rawBody); return input.requestId; },
+      publish: id => { published.push(id); },
+    },
+  });
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = async input => {
+    const path = new URL(String(input)).pathname;
+    calls.push(path);
+    if (path.endsWith('/confirm')) {
+      return Response.json({ errno: '12011', errmsg: 'Store cannot accept orders under Shopper Accept mode' });
+    }
+    return Response.json({ errno: 0, data: { auth_token: 'auth', refresh_token: 'refresh' } });
+  };
+  const body = payload({ shopId: REMOTE_SHOP_ID });
+  try {
+    const first = await subject.value.receive(TOKEN, body);
+    assert.equal(first.accepted, false);
+    assert.equal(first.status, 'failed');
+    const audit = subject.requestUpdates.at(-1);
+    assert.equal(audit?.stage, 'confirmation');
+    assert.equal(audit?.outcome, 'rejected');
+    assert.equal(audit?.localHttpStatus, 200);
+    assert.equal(audit?.remoteHttpStatus, 200);
+    assert.equal(audit?.remoteErrno, 12011);
+    assert.equal(audit?.profitRecognized, false);
+    const repeat = await subject.value.receive(TOKEN, body);
+    assert.equal(repeat.deduplicated, true);
+    assert.equal(repeat.accepted, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(subject.currentEvent()?.remoteErrno, 12011);
+  assert.equal(subject.currentEvent()?.acceptedCount, 0);
+  assert.equal(subject.currentEvent()?.confirmationCalls, 1);
+  assert.equal(subject.shopFindCalls.length, 1);
+  assert.equal(subject.inventoryFindCalls.length, 0);
+  assert.equal(subject.ambiguousBarrierWaits(), 0);
+  assert.deepEqual(subject.waits, []);
+  assert.deepEqual(calls.map(path => path.split('/').at(-1)), ['refresh', 'get', 'confirm']);
+  assert.deepEqual(copies, [body, body]);
+  assert.deepEqual(published, ['request-1', 'request-2']);
+});
+
+test('a previously recorded Shopper rejection remains final even with zero reserved calls', async t => {
+  t.mock.method(globalThis, 'fetch', async () => assert.fail('unexpected provider request'));
+  const subject = receiver({
+    existing: {
+      id: 'event-1', status: 'failed', appShopId: APP_SHOP_ID, didiShopId: REMOTE_SHOP_ID,
+      startedAt: new Date(), remoteHttpStatus: 200, remoteErrno: 12011, confirmationCalls: 0,
+    },
+  });
+  const result = await subject.value.receive(TOKEN, payload());
+  assert.equal(result.accepted, false);
+  assert.equal(result.deduplicated, true);
+  assert.equal(subject.shopFindCalls.length, 0);
+  assert.equal(subject.eventCreates.length, 0);
+});
+
+test('a 5xx carrying errno 12011 stays ambiguous and allows the remaining confirmation', async t => {
+  const subject = receiver();
+  let confirmations = 0;
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+    if (String(input).endsWith('/confirm') && ++confirmations === 1) {
+      return Response.json({ errno: 12011 }, { status: 503 });
+    }
+    return Response.json({ errno: 0, data: { auth_token: 'auth', refresh_token: 'refresh' } });
+  });
+  const body = payload({ shopId: REMOTE_SHOP_ID });
+  await assert.rejects(subject.value.receive(TOKEN, body), BadGatewayException);
+  assert.equal(subject.requestUpdates.at(-1)?.localHttpStatus, 502);
+  assert.equal((await subject.value.receive(TOKEN, body)).accepted, true);
+  assert.equal(subject.ambiguousBarrierWaits(), 1);
+  assert.equal(confirmations, 2);
+});
+
+test('Shopper mode on automatic confirmation two preserves the first acceptance and closes retries', async () => {
+  const subject = receiver({ automaticSecond: true });
+  const originalFetch = globalThis.fetch;
+  let confirmations = 0;
+  globalThis.fetch = async input => {
+    if (String(input).endsWith('/confirm') && ++confirmations === 2) {
+      return Response.json({ errno: 12011, errmsg: 'Shopper Accept mode' });
+    }
+    return Response.json({ errno: 0, data: { auth_token: 'auth', refresh_token: 'refresh' } });
+  };
+  try {
+    const body = payload({ shopId: REMOTE_SHOP_ID });
+    assert.equal((await subject.value.receive(TOKEN, body)).accepted, true);
+    assert.match(String(subject.requestUpdates.at(-1)?.errorMessage), /12011/);
+    assert.equal((await subject.value.receive(TOKEN, body)).deduplicated, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(confirmations, 2);
+  assert.equal(subject.currentEvent()?.acceptedCount, 1);
+  assert.equal(subject.currentEvent()?.status, 'accepted');
 });
 
 test('a 5xx confirmation outcome is ambiguous and never tries another shop candidate', async () => {
