@@ -416,57 +416,40 @@ export class CatalogSyncService {
     for (let offset = 0; offset < items.length; offset += 100) {
       await ensureActive?.();
       const chunk = items.slice(offset, offset + 100);
-      await this.prisma.$transaction([
-        ...chunk.map(item => this.prisma.brandItem.upsert({
-          where: { brandId_appItemId: { brandId: shop.brandId, appItemId: item.appItemId } },
-          create: {
-            brandId: shop.brandId,
-            name: item.name,
-            upc: item.upc,
-            appItemId: item.appItemId,
-            imageUrl: item.imageUrl,
-            sourceShopId: shop.shopId,
-            sourceCity: shop.city,
-            lastSeenAt: now,
-          },
-          update: {
-            name: item.name,
-            upc: item.upc,
-            imageUrl: item.imageUrl ?? undefined,
-            sourceShopId: shop.shopId,
-            sourceCity: shop.city,
-            lastSeenAt: now,
-          },
-        })),
-        ...chunk.map(item => this.prisma.brandShopItem.upsert({
-          where: {
-            brandId_shopId_appItemId: {
-              brandId: shop.brandId,
-              shopId: shop.shopId,
-              appItemId: item.appItemId,
-            },
-          },
-          create: {
-            brandId: shop.brandId,
-            shopId: shop.shopId,
-            name: item.name,
-            upc: item.upc,
-            appItemId: item.appItemId,
-            available: true,
-            source: 'menu',
-            lastError: null,
-            lastSeenAt: now,
-          },
-          update: {
-            name: item.name,
-            upc: item.upc,
-            available: true,
-            source: 'menu',
-            lastError: null,
-            lastSeenAt: now,
-          },
-        })),
-      ]);
+      // One atomic statement per chunk. Concurrent shops can share brand items,
+      // so acquire those locks in a consistent order even when menu order varies.
+      await this.prisma.$executeRaw`
+        WITH saved_items AS (
+          INSERT INTO brand_item (
+            id, brand_id, name, upc, app_item_id, image_url,
+            source_shop_id, source_city, last_seen_at, updated_at
+          )
+          SELECT gen_random_uuid(), ${shop.brandId}::uuid, item.name, item.upc,
+                 item."appItemId", item."imageUrl", ${shop.shopId}::text,
+                 ${shop.city}::text, ${now}::timestamptz, now()
+          FROM jsonb_to_recordset(${JSON.stringify(chunk)}::jsonb)
+            AS item(name text, upc text, "appItemId" text, "imageUrl" text)
+          ORDER BY item."appItemId" COLLATE "C"
+          ON CONFLICT (brand_id, app_item_id) DO UPDATE SET
+            name = EXCLUDED.name, upc = EXCLUDED.upc,
+            image_url = COALESCE(EXCLUDED.image_url, brand_item.image_url),
+            source_shop_id = EXCLUDED.source_shop_id, source_city = EXCLUDED.source_city,
+            last_seen_at = EXCLUDED.last_seen_at, updated_at = EXCLUDED.updated_at
+          RETURNING brand_id, source_shop_id, name, upc, app_item_id, last_seen_at
+        )
+        INSERT INTO brand_shop_item (
+          id, brand_id, shop_id, name, upc, app_item_id,
+          available, source, last_error, last_seen_at, updated_at
+        )
+        SELECT gen_random_uuid(), brand_id, source_shop_id, name, upc, app_item_id,
+               true, 'menu', NULL, last_seen_at, now()
+        FROM saved_items
+        ORDER BY app_item_id COLLATE "C"
+        ON CONFLICT (brand_id, shop_id, app_item_id) DO UPDATE SET
+          name = EXCLUDED.name, upc = EXCLUDED.upc, available = true,
+          source = 'menu', last_error = NULL,
+          last_seen_at = EXCLUDED.last_seen_at, updated_at = EXCLUDED.updated_at
+      `;
     }
     await ensureActive?.();
     await this.prisma.brandShopItem.deleteMany({

@@ -38,6 +38,7 @@ export const DIDI_ORDER_WEBHOOK_SECOND_ACCEPTANCE_DELAY_MS = 10_000;
 // This safety interval applies only when the outcome of a failed POST is unknown.
 const AMBIGUOUS_CONFIRMATION_RETRY_MS = 10_000;
 const DIDI_ORDER_CONFIRM_TIMEOUT_MS = 30_000;
+const SHOPPER_ACCEPT_MODE_ERRNO = 12011;
 export const DIDI_ORDER_ACCEPTANCE_TIMEOUT_MS = 190_000;
 // A live request must never be reclaimed while it can still be resolving or
 // confirming. Keep an explicit recovery margin for final audit persistence.
@@ -700,6 +701,29 @@ export class DidiOrderWebhooksService {
             throw new BadGatewayException('DiDi order confirmation failed');
           }
           remote = error;
+          if (error.errno === SHOPPER_ACCEPT_MODE_ERRNO) {
+            // Only the shopper can accept this order. A different store mapping
+            // cannot change that. Acknowledge delivery without recording a sale.
+            failureDetail = safeError(error, auditSecrets);
+            await this.markEventAttemptFailed(event, error, failureDetail);
+            await this.completeRequest(requestLog.id, requestStartedAt, {
+              stage: 'confirmation',
+              outcome: 'rejected',
+              localHttpStatus: HttpStatus.OK,
+              remoteHttpStatus: error.httpStatus,
+              remoteErrno: error.errno,
+              remoteErrmsg: sanitizeAuditText(error.errmsg),
+              errorMessage: failureDetail,
+              profitRecognized: false,
+            });
+            return {
+              accepted: event.acceptedCount > 0,
+              deduplicated: false,
+              orderId: payload.orderId,
+              appShopId: candidate.appShopId,
+              status: event.acceptedCount > 0 ? 'accepted' as const : 'failed' as const,
+            };
+          }
           try {
             const alternative = await nextAlternative();
             if (!alternative) {
@@ -923,7 +947,9 @@ export class DidiOrderWebhooksService {
       // is the only failure for which reusing the slot cannot exceed two
       // possible provider-side acceptances. Timeout, network, 5xx and invalid
       // JSON stay reserved because the remote outcome is unknowable.
-      if (isExplicitSafeDidiOrderRejection(error)) {
+      // A final shopper rejection also closes the second slot if the first
+      // confirmation succeeded. Retain the call without incrementing accepted_count.
+      if (isExplicitSafeDidiOrderRejection(error) && error.errno !== SHOPPER_ACCEPT_MODE_ERRNO) {
         await this.releaseConfirmationCall(eventId, confirmationCall);
       }
       throw error;
@@ -1012,6 +1038,12 @@ export class DidiOrderWebhooksService {
             remoteError,
             safeError(error, [args.authToken]),
           );
+          if (isExplicitSafeDidiOrderRejection(error) && error.errno === SHOPPER_ACCEPT_MODE_ERRNO) {
+            await this.prisma.didiOrderWebhookRequest.update({
+              where: { id: args.requestId },
+              data: { errorMessage: 'Second confirmation rejected: Shopper Accept Mode (errno=12011)' },
+            });
+          }
         } catch {
           // The first acceptance is already durable. A failed audit restoration
           // must not turn the successfully accepted webhook response into a 5xx.
@@ -1046,6 +1078,8 @@ export class DidiOrderWebhooksService {
         startedAt: true,
         acceptedAt: true,
         failedAt: true,
+        remoteErrno: true,
+        remoteHttpStatus: true,
         acceptedCount: true,
         confirmationCalls: true,
         shop: { select: { shopId: true } },
@@ -1081,6 +1115,7 @@ export class DidiOrderWebhooksService {
       acceptedCount: existing.acceptedCount,
       confirmationCalls: existing.confirmationCalls,
     };
+    if (isFinalShopperRejection(existing)) return duplicate;
     if (secondDelayMs === null && existing.acceptedCount > 0) return duplicate;
     const effectiveConfirmationCalls = Math.max(
       existing.confirmationCalls,
@@ -1600,6 +1635,8 @@ export class DidiOrderWebhooksService {
         startedAt: true,
         acceptedAt: true,
         failedAt: true,
+        remoteErrno: true,
+        remoteHttpStatus: true,
         shop: { select: { shopId: true } },
       },
     });
@@ -1616,7 +1653,8 @@ export class DidiOrderWebhooksService {
     }
     const acceptanceLimit = secondDelayMs === null ? 1 : 2;
     if (
-      existing.acceptedCount >= acceptanceLimit
+      isFinalShopperRejection(existing)
+      || existing.acceptedCount >= acceptanceLimit
       || Math.max(existing.confirmationCalls, existing.acceptedCount) >= 2
     ) return { ...existing, claimed: false };
 
@@ -1646,6 +1684,8 @@ export class DidiOrderWebhooksService {
             status: 'failed' as const,
             acceptedCount: existing.acceptedCount,
             confirmationCalls: existing.confirmationCalls,
+            remoteErrno: existing.remoteErrno,
+            remoteHttpStatus: existing.remoteHttpStatus,
             ...(existing.confirmationCalls > existing.acceptedCount
               ? { failedAt: { lte: ambiguousRetryBefore } }
               : {}),
@@ -1720,6 +1760,8 @@ export class DidiOrderWebhooksService {
         startedAt: true,
         acceptedAt: true,
         failedAt: true,
+        remoteErrno: true,
+        remoteHttpStatus: true,
         shop: { select: { shopId: true } },
       },
     });
@@ -1916,6 +1958,18 @@ function normalizeLegacyResolutionSource(
   return remoteShopValidated && source === DidiOrderWebhookShopResolutionSource.local
     ? DidiOrderWebhookShopResolutionSource.remote
     : source;
+}
+
+// This also covers rows written before the terminal-rejection shortcut.
+// A provider 5xx remains ambiguous even if its body includes an errno.
+function isFinalShopperRejection(event: {
+  status: string;
+  remoteHttpStatus: number | null;
+  remoteErrno: number | null;
+}) {
+  return event.status === 'failed'
+    && event.remoteHttpStatus !== null && event.remoteHttpStatus < 500
+    && event.remoteErrno === SHOPPER_ACCEPT_MODE_ERRNO;
 }
 
 function isExplicitSafeDidiOrderRejection(
