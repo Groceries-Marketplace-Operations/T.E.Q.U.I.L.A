@@ -19,7 +19,7 @@ test('Soriana stock processes one full daily wave concurrently', async () => {
   }));
   const rule = {
     id: 'rule', name: 'Soriana stock', kind: 'stock_transform',
-    country: 'MX', sftpApplicationId: 'sftp', active: true,
+    country: 'MX', sftpApplicationId: '33333333-3333-4333-8333-333333333333', active: true,
     filePattern: 'preciosdidi*', sourceScope: 'all',
     includedAppShopIds: [], excludedUpcs: [], delimiter: '|',
     stockColumn: 5, stockRules: [], stockTargets: targets,
@@ -43,6 +43,9 @@ test('Soriana stock processes one full daily wave concurrently', async () => {
     },
   }));
   const prisma: any = {
+    sftpApplication: { findFirst: async () => ({ id: rule.sftpApplicationId, stockLayoutVerifiedAt: new Date(), name: 'Soriana', brandLinks: [{ brandId: 'brand' }] }) },
+    brand: { findMany: async () => [{ id: 'brand', brandName: 'Soriana' }] },
+    shop: { findMany: async () => rule.stockTargets.map(({ appShopId }: any) => ({ appShopId, shopId: appShopId })) },
     fileIntegrationExecution: {
       updateMany: async () => ({ count: 1 }),
       findUnique: async () => ({ rule }),

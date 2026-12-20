@@ -1,8 +1,10 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import SftpClient = require('ssh2-sftp-client');
 import { decrypt, encrypt } from '../common/crypto.util';
+import { normalizeStockLayout } from '../file-integrations/stock-layout.util';
+import { resolveStockSource } from '../file-integrations/stock-source.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateSftpApplicationDto } from './dto/create-sftp-application.dto';
 import { SftpBrandLinksDto } from './dto/sftp-brand-links.dto';
@@ -25,6 +27,9 @@ const SAFE_SELECT = {
   username: true,
   rootPath: true,
   purpose: true,
+  stockControlEnabled: true,
+  stockLayout: true,
+  stockLayoutVerifiedAt: true,
   linksUpdatedBy: { select: { name: true } },
   linksUpdatedAt: true,
   brandLinks: {
@@ -177,10 +182,81 @@ export class SftpApplicationsService {
     }
   }
 
+  // Share the stock editor's per-account lock so a concurrent rule cannot
+  // start pointing at another brand or server during a configuration change.
+  private async lockAccount(db: Prisma.TransactionClient, id: string) {
+    await db.$queryRaw`SELECT pg_advisory_xact_lock(83164522, hashtext(${id}::uuid::text))::text`;
+    await db.$queryRaw`SELECT id FROM sftp_application WHERE id = ${id}::uuid FOR UPDATE`;
+  }
+
+  private async assertNoStockRules(db: Prisma.TransactionClient, id: string) {
+    const rule = await db.stockControlItemRule.findFirst({
+      where: { sftpApplicationId: id, deletedAt: null },
+      select: { id: true },
+    });
+    if (rule) throw new BadRequestException(
+      'Esta cuenta tiene reglas de Control de stock. Retira las reglas, incluidas las pausadas, antes de cambiar su destino o deshabilitar la cuenta.',
+    );
+    await this.assertStockPaused(db, id);
+  }
+
+  private async assertStockPaused(db: Prisma.TransactionClient, id: string) {
+    const engine = await db.fileIntegrationRule.findFirst({
+      where: {
+        sftpApplicationId: id, kind: 'stock_transform', deletedAt: null,
+        OR: [{ active: true }, { executions: { some: { status: { in: ['pending', 'running'] } } } }],
+      },
+      select: { id: true },
+    });
+    if (engine) throw new BadRequestException(
+      'Control de stock sigue activo o hay una ejecución pendiente. Pausa el procesamiento y espera a que termine antes de modificar la cuenta.',
+    );
+  }
+
+  private async syncStockLayout(
+    db: Prisma.TransactionClient, id: string, layout: ReturnType<typeof normalizeStockLayout>, editorId: string,
+  ) {
+    const where = { sftpApplicationId: id, kind: 'stock_transform' as const, deletedAt: null, active: false };
+    const updated = await db.fileIntegrationRule.updateMany({
+      where,
+      data: {
+        delimiter: layout.delimiter, stockColumn: layout.stockColumn - 1,
+        lastConfigChangedAt: new Date(), lastConfigChangedById: editorId,
+      },
+    });
+    if (updated.count) {
+      // Keep fingerprints and previous outputs to prevent double stock reductions.
+      await db.fileIntegrationFileState.updateMany({
+        where: { rule: where },
+        data: { status: 'pending', attempts: 0, lastError: null, processingAt: null, processedAt: null },
+      });
+    }
+  }
+
+  private validateStockLinks(ids: string[], purpose: string, active: boolean) {
+    if (purpose !== 'catalog' || !active || !ids.length) {
+      throw new BadRequestException('Control de stock requiere una cuenta de catálogo activa con al menos una marca de México.');
+    }
+  }
+
+  private async requireLayoutEditor(db: Prisma.TransactionClient, actorId: string) {
+    // Check the live role as a session may still carry roles from before a revocation.
+    const editor = actorId && await db.account.findFirst({
+      where: { id: actorId, deletedAt: null, roles: { has: 'super_admin' } }, select: { id: true },
+    });
+    if (!editor) throw new ForbiddenException('Solo un superadministrador puede configurar las columnas de stock.');
+  }
+
   async create(dto: CreateSftpApplicationDto, createdById: string) {
     const ids = requestedBrands(dto);
     const purpose = dto.purpose ?? 'catalog';
+    if (dto.stockControlEnabled) this.validateStockLinks(ids, purpose, dto.active ?? true);
+    if (!dto.stockControlEnabled && dto.stockLayout !== undefined) {
+      throw new BadRequestException('Habilita Control de stock para configurar las columnas.');
+    }
+    const stockLayout = dto.stockControlEnabled ? normalizeStockLayout(dto.stockLayout) : undefined;
     return this.prisma.$transaction(async db => {
+      if (dto.stockLayout !== undefined) await this.requireLayoutEditor(db, createdById);
       await this.validateLinks(db, ids, purpose);
       const account = await db.sftpApplication.create({
         data: {
@@ -193,6 +269,8 @@ export class SftpApplicationsService {
           active: dto.active,
           createdById,
           purpose,
+          stockControlEnabled: dto.stockControlEnabled ?? false,
+          stockLayout: stockLayout && { ...stockLayout },
           brandId: ids.length === 1 ? ids[0] : null,
           linksUpdatedAt: new Date(),
           linksUpdatedById: createdById,
@@ -200,17 +278,22 @@ export class SftpApplicationsService {
         },
         select: SAFE_SELECT,
       });
+      if (dto.stockControlEnabled) await resolveStockSource(db, account.id);
       return (await this.withBrandDetails(db, [account]))[0];
     });
   }
 
   async update(id: string, dto: UpdateSftpApplicationDto, editorId: string) {
     return this.prisma.$transaction(async db => {
-      // Serialize edits to this one account before checking the client's revision.
-      await db.$queryRaw`SELECT id FROM sftp_application WHERE id = ${id}::uuid FOR UPDATE`;
+      if (dto.stockLayout !== undefined) await this.requireLayoutEditor(db, editorId);
+      await this.lockAccount(db, id);
       const current = await db.sftpApplication.findFirst({
         where: { id, deletedAt: null },
-        select: { purpose: true, updatedAt: true, brandLinks: { select: { brandId: true } } },
+        select: {
+          purpose: true, updatedAt: true, brandLinks: { select: { brandId: true } },
+          stockControlEnabled: true, stockLayout: true,
+          active: true, name: true, host: true, port: true, username: true, rootPath: true,
+        },
       });
       if (!current) throw new NotFoundException('SFTP application not found');
       if (dto.expectedUpdatedAt && new Date(dto.expectedUpdatedAt).getTime() !== current.updatedAt.getTime()) {
@@ -221,7 +304,26 @@ export class SftpApplicationsService {
       const selected = new Set(ids);
       const changed = ids.length !== previous.length || previous.some(id => !selected.has(id));
       const purpose = dto.purpose ?? current.purpose;
-      const editedLinks = changed || purpose !== current.purpose;
+      const stockControlEnabled = dto.stockControlEnabled ?? current.stockControlEnabled;
+      const editedLinks = changed || purpose !== current.purpose || stockControlEnabled !== current.stockControlEnabled;
+      if (!stockControlEnabled && dto.stockLayout !== undefined) {
+        throw new BadRequestException('Habilita Control de stock para configurar las columnas.');
+      }
+      const layout = dto.stockLayout === undefined ? undefined : normalizeStockLayout(dto.stockLayout);
+      const changedLayout = layout && JSON.stringify(layout) !== JSON.stringify(normalizeStockLayout(current.stockLayout))
+        ? layout : undefined;
+      const rootPath = dto.rootPath === undefined ? undefined : dto.rootPath?.trim() || null;
+      const newDestination = (dto.host !== undefined && dto.host !== current.host)
+        || (dto.port !== undefined && dto.port !== current.port)
+        || (dto.username !== undefined && dto.username !== current.username)
+        || (rootPath !== undefined && rootPath !== current.rootPath)
+        || (!previous.length && dto.name !== undefined && dto.name !== current.name);
+      if (current.stockControlEnabled && (editedLinks || newDestination || (current.active && dto.active === false))) {
+        await this.assertNoStockRules(db, id);
+      } else if (changedLayout) {
+        await this.assertStockPaused(db, id);
+      }
+      if (stockControlEnabled && editedLinks) this.validateStockLinks(ids, purpose, dto.active ?? current.active);
       if (editedLinks) await this.validateLinks(db, ids, purpose);
       const account = await db.sftpApplication.update({
         where: { id },
@@ -231,10 +333,13 @@ export class SftpApplicationsService {
           port: dto.port,
           username: dto.username,
           password: dto.password ? encrypt(dto.password, this.encryptionKey) : undefined,
-          rootPath: dto.rootPath === undefined ? undefined : dto.rootPath.trim() || null,
+          rootPath,
           active: dto.active,
           purpose,
-          ...(editedLinks && { linksUpdatedById: editorId, linksUpdatedAt: new Date() }),
+          stockControlEnabled,
+          stockLayout: changedLayout && { ...changedLayout },
+          ...((editedLinks || newDestination || changedLayout) && { stockLayoutVerifiedAt: null }),
+          ...((editedLinks || changedLayout) && { linksUpdatedById: editorId, linksUpdatedAt: new Date() }),
           ...(changed && {
             brandId: ids.length === 1 ? ids[0] : null,
             brandLinks: { deleteMany: {}, create: ids.map(brandId => ({ brandId })) },
@@ -242,18 +347,29 @@ export class SftpApplicationsService {
         },
         select: SAFE_SELECT,
       });
+      if (stockControlEnabled && (editedLinks || changedLayout || (!current.active && dto.active) || (newDestination && account.active))) {
+        await resolveStockSource(db, id);
+      }
+      if (changedLayout) await this.syncStockLayout(db, id, changedLayout, editorId);
       return (await this.withBrandDetails(db, [account]))[0];
     });
   }
 
   async remove(id: string) {
-    await this.findOne(id);
-    const account = await this.prisma.sftpApplication.update({
-      where: { id },
-      data: { deletedAt: new Date(), active: false },
-      select: SAFE_SELECT,
+    return this.prisma.$transaction(async db => {
+      await this.lockAccount(db, id);
+      const current = await db.sftpApplication.findFirst({
+        where: { id, deletedAt: null }, select: { stockControlEnabled: true },
+      });
+      if (!current) throw new NotFoundException('SFTP application not found');
+      if (current.stockControlEnabled) await this.assertNoStockRules(db, id);
+      const account = await db.sftpApplication.update({
+        where: { id },
+        data: { deletedAt: new Date(), active: false, stockControlEnabled: false, stockLayoutVerifiedAt: null },
+        select: SAFE_SELECT,
+      });
+      return (await this.withBrandDetails(db, [account]))[0];
     });
-    return (await this.withBrandDetails(this.prisma, [account]))[0];
   }
 
   async testConnection(id: string) {
@@ -281,14 +397,5 @@ export class SftpApplicationsService {
     } finally {
       await client.end().catch(() => false);
     }
-  }
-
-  private async findOne(id: string) {
-    const application = await this.prisma.sftpApplication.findUnique({
-      where: { id },
-      select: { id: true, deletedAt: true },
-    });
-    if (!application || application.deletedAt) throw new NotFoundException('SFTP application not found');
-    return application;
   }
 }

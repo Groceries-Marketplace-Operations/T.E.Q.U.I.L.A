@@ -36,7 +36,7 @@ import FileIntegrationsPage from './pages/integrations/FileIntegrationsPage';
 import PromotionApiPage from './pages/integrations/PromotionApiPage';
 import PermissionRoute from './auth/PermissionRoute';
 import { useAuth } from './auth/AuthContext';
-import { fallbackHomePath, hasPermission, sftpProcessingReadPermissions, taskCreationPermissions } from './auth/permissions';
+import { fallbackHomePath, hasPermission, sftpProcessingReadPermissions, stockControlReadPermissions, taskCreationPermissions } from './auth/permissions';
 import AccessDenied from './pages/AccessDenied';
 import RoleAccessPage from './pages/admin/RoleAccessPage';
 import StoreOnboardingPage from './pages/integrations/StoreOnboardingPage';
@@ -117,7 +117,7 @@ export default function App() {
               <Route path="integrations/sftp-api/:id" element={protectedPage('integrations.sftp_api', <SftpApiPage />)} />
               <Route path="integrations/custom" element={protectedPage('integrations.custom', <FileIntegrationsPage kind="price_filter" />)} />
               <Route path="integrations/sftp-processing" element={<AdminOnly>{protectedPage(sftpProcessingReadPermissions, <FileIntegrationsPage kind="price_filter" standaloneSftp />)}</AdminOnly>} />
-              <Route path="integrations/stock-control" element={<AdminOnly>{protectedPage('integrations.sftp_processing', <StockControlPage />)}</AdminOnly>} />
+              <Route path="integrations/stock-control" element={<AdminOnly>{protectedPage(stockControlReadPermissions, <StockControlPage />)}</AdminOnly>} />
               <Route path="integrations/sftp-dictionary" element={<AdminOnly>{protectedPage('integrations.sftp_processing', <SftpDictionaryPage />)}</AdminOnly>} />
               <Route path="integrations/promo-manager" element={<AdminOnly>{protectedPage('integrations.promotion_api.execute', <PromoManagerPage />)}</AdminOnly>} />
               <Route path="integrations/promotion-api" element={protectedPage('integrations.promotion_api', <PromotionApiPage />)} />

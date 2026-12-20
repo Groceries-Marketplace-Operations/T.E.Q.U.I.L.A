@@ -3,6 +3,7 @@ import type {
   Account,
   Paginated,
   SftpBrand,
+  StockLayout,
   StoreEmergency,
   StoreEmergencyTarget,
   StoreEmergencyTimelineResponse,
@@ -343,31 +344,65 @@ export const sftpApplicationsApi = {
   test: (id: string) => client.post(`/sftp-applications/${id}/test`),
 };
 
+export type StockSource = {
+  id: string;
+  name: string;
+  brands: Array<{ id: string; brandName: string }>;
+  shopCount: number;
+  stockLayout: StockLayout;
+  stockLayoutVerifiedAt: string | null;
+};
+
+export type StockLayoutPreview = {
+  fileName: string;
+  rowsRead: number;
+  hasHeader: boolean;
+  samples: Array<{ appShopId: string; upc: string; stock: string }>;
+  simulation: {
+    rowsChanged: number;
+    rowsTargeted: number;
+    samples: Array<{ line: number; appShopId: string; upc: string; before: string; after: string }>;
+  } | null;
+  stockLayoutVerifiedAt: string | null;
+  matchedShops: number;
+  verified: boolean;
+  message: string;
+};
+
+const stockScope = (sftpApplicationId: string) => ({ params: { sftpApplicationId } });
+
 export const fileIntegrationsApi = {
   sftpOptions: (kind?: 'complex_promotion_reader') => client.get('/integrations/file-integrations/sftp-options', { params: { kind } }),
   dictionary: () => client.get('/integrations/file-integrations/sftp-dictionary'),
   stockCapabilities: () => client.get('/integrations/file-integrations/stock-capabilities'),
-  stockShops: () => client.get('/integrations/file-integrations/stock-shops'),
-  stockItems: (page: number, search: string, status: string) => client.get('/integrations/file-integrations/stock-items', { params: { page, search, status } }),
-  stockItem: (id: string) => client.get(`/integrations/file-integrations/stock-items/${id}`),
-  checkStockItem: (data: object) => client.post('/integrations/file-integrations/stock-items/check', data),
-  createStockItem: (data: object) => client.post('/integrations/file-integrations/stock-items', data),
-  createStockItemsBulk: (data: object) => client.post('/integrations/file-integrations/stock-items/bulk', data),
-  updateStockItem: (id: string, data: object) => client.patch(`/integrations/file-integrations/stock-items/${id}`, data),
-  deleteStockItem: (id: string) => client.delete(`/integrations/file-integrations/stock-items/${id}`),
-  stockEngine: () => client.get('/integrations/file-integrations/stock-items/engine'),
-  setStockEngine: (settings: { enabled?: boolean; runTimes?: string[] }) =>
-    client.patch('/integrations/file-integrations/stock-items/engine', settings),
+  stockSources: () => client.get<StockSource[]>('/integrations/file-integrations/stock-sources'),
+  stockLayoutPreview: (sourceId: string, file?: File) => {
+    const form = new FormData();
+    if (file) form.append('file', file);
+    return client.post<StockLayoutPreview>('/integrations/file-integrations/stock-layout-preview', form, stockScope(sourceId));
+  },
+  stockShops: (sourceId: string) => client.get('/integrations/file-integrations/stock-shops', stockScope(sourceId)),
+  stockItems: (sftpApplicationId: string, page: number, search: string, status: string) =>
+    client.get('/integrations/file-integrations/stock-items', { params: { sftpApplicationId, page, search, status } }),
+  stockItem: (sourceId: string, id: string) => client.get(`/integrations/file-integrations/stock-items/${id}`, stockScope(sourceId)),
+  checkStockItem: (sourceId: string, data: object) => client.post('/integrations/file-integrations/stock-items/check', data, stockScope(sourceId)),
+  createStockItem: (sourceId: string, data: object) => client.post('/integrations/file-integrations/stock-items', data, stockScope(sourceId)),
+  createStockItemsBulk: (sourceId: string, data: object) => client.post('/integrations/file-integrations/stock-items/bulk', data, stockScope(sourceId)),
+  updateStockItem: (sourceId: string, id: string, data: object) => client.patch(`/integrations/file-integrations/stock-items/${id}`, data, stockScope(sourceId)),
+  deleteStockItem: (sourceId: string, id: string) => client.delete(`/integrations/file-integrations/stock-items/${id}`, stockScope(sourceId)),
+  stockEngine: (sourceId: string) => client.get('/integrations/file-integrations/stock-items/engine', stockScope(sourceId)),
+  setStockEngine: (sourceId: string, settings: { enabled?: boolean; runTimes?: string[] }) =>
+    client.patch('/integrations/file-integrations/stock-items/engine', settings, stockScope(sourceId)),
   stockRules: (page: number, search: string, status: string) => client.get('/integrations/file-integrations/stock-rules', { params: { page, search, status } }),
   stockRule: (id: string) => client.get(`/integrations/file-integrations/stock-rules/${id}`),
-  stockPreview: (file: File, stockTargets: Array<{ appShopId: string; upc: string; overrides?: Array<{
+  stockPreview: (sourceId: string, file: File, stockTargets: Array<{ appShopId: string; upc: string; overrides?: Array<{
     operator: 'eq' | 'gt' | 'gte' | 'lte' | 'any'; value: number; setTo: number;
     action?: 'set' | 'subtract' | 'reduce_percent' }> }>) => {
     const form = new FormData();
     form.append('file', file);
     form.append('stockRules', '[]');
     form.append('stockTargets', JSON.stringify(stockTargets));
-    return client.post('/integrations/file-integrations/stock-preview', form);
+    return client.post('/integrations/file-integrations/stock-preview', form, stockScope(sourceId));
   },
   list: (kind: 'complex_promotion_reader' | 'price_filter' | 'store_file_splitter' | 'daily_status_activation' | 'stock_transform') => client.get(`/integrations/file-integrations/rules/${kind}`),
   create: (data: object) => client.post('/integrations/file-integrations/rules', data),

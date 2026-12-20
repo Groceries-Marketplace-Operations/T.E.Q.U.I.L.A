@@ -1,3 +1,4 @@
+import { StockLayoutPreviewService } from './stock-layout-preview.service';
 import { BullModule } from '@nestjs/bullmq';
 import { Module } from '@nestjs/common';
 import { FileIntegrationProcessor } from './file-integration.processor';
@@ -59,6 +60,7 @@ import { SftpProcessingRetentionService } from './sftp-processing-retention.serv
     PromoManagerPermissionGuard,
     FileIntegrationsService,
     StockControlItemService,
+    StockLayoutPreviewService,
     FileIntegrationProcessor,
     FileIntegrationScheduler,
     SftpProcessingRetentionService,

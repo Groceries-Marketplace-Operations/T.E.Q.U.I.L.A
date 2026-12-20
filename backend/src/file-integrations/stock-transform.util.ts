@@ -1,5 +1,6 @@
 import { gzipSync, gunzipSync } from 'zlib';
 import { createHash } from 'crypto';
+import { DEFAULT_STOCK_LAYOUT, normalizeStockLayout, StockLayout } from './stock-layout.util';
 
 export interface StockThresholdRule {
   above: number;
@@ -212,6 +213,21 @@ export function normalizeStockRules(value: unknown): StockThresholdRule[] {
   return rules;
 }
 
+// A misplaced stock column may be a numeric price. Only skip a header when
+// all three selected columns identify the expected kind of value.
+function stockHeader(shop: string, upc: string, stock: string) {
+  const label = (text: string) => text.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/[\s_-]/g, '');
+  return /^(?:appshopid|shopid|storeid|store|tienda|idtienda|tiendaid|sucursal|idsucursal|sucursalid)$/.test(label(shop))
+    && /^(?:upc|ean|ean13|gtin|barcode|codigo|codigobarras|codigodebarras)$/.test(label(upc))
+    && /^(?:stock|quantity|qty|existencia|existencias|inventario|cantidad|disponible|stockdisponible)$/.test(label(stock));
+}
+
+function stockCell(value: string) {
+  const trimmed = value.trim();
+  return trimmed.startsWith('"') ? trimmed.slice(1, -1).trim() : trimmed;
+}
+
 export function transformSorianaStock(
   source: string,
   rulesInput: unknown,
@@ -219,7 +235,17 @@ export function transformSorianaStock(
   stockColumn = 5,
   previousOutputValues: unknown = null,
   excludedProductKeys: ReadonlySet<string> = new Set(),
+  layout?: StockLayout,
+  expectedShopId?: string,
 ) {
+  const strict = layout !== undefined || expectedShopId !== undefined;
+  if (layout === undefined && stockColumn !== 5) throw new Error('Soriana stock must be in the sixth column');
+  const format = normalizeStockLayout(layout === undefined ? DEFAULT_STOCK_LAYOUT : layout);
+  const shopIndex = format.shopColumn - 1, upcIndex = format.upcColumn - 1, stockIndex = format.stockColumn - 1;
+  if (expectedShopId !== undefined && (typeof expectedShopId !== 'string' || !/^\d{1,30}$/.test(expectedShopId.trim()))) {
+    throw new Error('El ID de tienda en el nombre del archivo debe ser numérico.');
+  }
+  const expected = expectedShopId === undefined ? undefined : normalizedShopId(expectedShopId);
   const rules = normalizeStockRules(rulesInput ?? []);
   const targets = normalizeStockTargets(targetsInput);
   if (rules.length === 0 && targets.some(target => !target.overrides?.length)) {
@@ -230,9 +256,12 @@ export function transformSorianaStock(
   const compressHistory = targets.some(target => target.upc === '*' && target.overrides?.some(rule =>
     rule.action === 'subtract' || rule.action === 'reduce_percent'));
   const seen = new Set<string>();
-  if (stockColumn !== 5) throw new Error('Soriana stock must be in the sixth column');
-  if (!source.trim()) throw new Error('The CSV is empty');
-  const parts = source.split(/(\r\n|\n|\r)/);
+  if (!source.trim()) throw new Error(strict ? 'El CSV está vacío.' : 'The CSV is empty');
+  if (strict && /[\u0000\uFFFD]/.test(source)) throw new Error('El archivo contiene caracteres inválidos. Usa UTF-8.');
+  const bom = source.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const parts = source.slice(bom.length).split(/(\r\n|\n|\r)/);
+  const layoutSamples: Array<{ appShopId: string; upc: string; stock: string }> = [];
+  const layoutShopIds = new Set<string>();
   let rowsRead = 0;
   let rowsChanged = 0;
   let rowsTargeted = 0;
@@ -250,28 +279,53 @@ export function transformSorianaStock(
   for (let index = 0; index < parts.length; index += 2) {
     const line = parts[index];
     if (!line) continue;
-    const columns = line.split('|');
-    if (index === 0 && columns[0]?.replace(/^\uFEFF/, '').trim().toLowerCase() === 'app_shop_id'
-      && columns[1]?.trim().toLowerCase() === 'upc') {
-      if (columns.length !== 6 || columns[5]?.trim().toLowerCase() !== 'stock') {
+    const lineNumber = index / 2 + 1;
+    const columns = line.split(format.delimiter);
+    if (columns.length !== format.columnCount) {
+      if (!strict) throw new Error(`Line ${lineNumber}: expected six Soriana columns, got ${columns.length}`);
+      throw new Error(`La fila ${lineNumber} tiene ${columns.length} columnas y se esperaban ${format.columnCount}. Revisa el separador.`);
+    }
+    // Simple quoted cells are fine; do not guess positions across quoted
+    // delimiters, escaped quotes or embedded newlines.
+    if (line.includes('"') && columns.some(value => value.trimStart().startsWith('"') && !/^\s*"[^"]*"\s*$/.test(value))) {
+      throw new Error(`Revisa las comillas en la fila ${lineNumber}. Evita separadores y saltos de línea dentro de un campo.`);
+    }
+    const shop = stockCell(columns[shopIndex]);
+    const upc = stockCell(columns[upcIndex]);
+    const raw = stockCell(columns[stockIndex]);
+    if (!rowsRead && !hasHeader && !/^\d+$/.test(shop)) {
+      if (stockHeader(shop, upc, raw)) {
+        hasHeader = true;
+        continue;
+      }
+      if (!strict && shop.toLowerCase() === 'app_shop_id') {
         throw new Error('Soriana header must have six columns ending in stock');
       }
-      hasHeader = true;
-      continue;
+      if (strict && shop) throw new Error(`Revisa el encabezado o el ID de tienda en la fila ${lineNumber}. Las columnas de tienda, UPC y stock no coinciden con el formato elegido.`);
     }
-    if (columns.length !== 6) throw new Error(`Line ${Math.floor(index / 2) + 1}: expected six Soriana columns, got ${columns.length}`);
-    if (!columns[0]?.trim() || !columns[1]?.trim()) {
-      throw new Error(`Line ${Math.floor(index / 2) + 1}: store ID or UPC is empty`);
+    if (!shop || !upc) throw new Error(strict
+      ? `Falta el ID de tienda o el UPC en la fila ${lineNumber}.` : `Line ${lineNumber}: store ID or UPC is empty`);
+    if (strict && (!/^\d{1,30}$/.test(shop) || upc === '*' || !/^[^\s|,;"]{1,120}$/.test(upc))) {
+      throw new Error(`El ID de tienda o el UPC de la fila ${lineNumber} no es válido. Revisa las columnas ${format.shopColumn} y ${format.upcColumn}.`);
+    }
+    const shopId = normalizedShopId(shop), code = normalizedUpc(upc);
+    if (expected !== undefined && shopId !== expected) {
+      throw new Error(`La fila ${lineNumber} pertenece a la tienda ${shop} y el nombre del archivo indica la tienda ${expectedShopId}.`);
+    }
+    const numeric = /^\d+(?:\.\d+)?$/.test(raw) && Number.isFinite(Number(raw));
+    if (strict && (!numeric || Number(raw) > Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`El stock de la fila ${lineNumber}, columna ${format.stockColumn}, debe ser un número no negativo.`);
     }
     rowsRead++;
-    const raw = columns[stockColumn].trim();
-    const numeric = /^\d+(?:\.\d+)?$/.test(raw) && Number.isFinite(Number(raw));
+    if (layoutSamples.length < 5) layoutSamples.push({ appShopId: shop, upc, stock: raw });
+    layoutShopIds.add(shopId);
     const canonical = numeric ? String(Number(raw)) : raw;
-    const productKey = `${normalizedShopId(columns[0])}|${normalizedUpc(columns[1])}`;
+    // The same product must keep its history when a supplier reorders columns.
+    const productKey = `${shopId}|${code}`;
     const fingerprintPrefix = `${productKey}|`;
     beforeHash.update(`${fingerprintPrefix}${canonical}\n`);
-    const key = `${normalizedShopId(columns[0])}\0${normalizedUpc(columns[1])}`;
-    const wildcard = targetByKey.get(normalizedShopId(columns[0]) + String.fromCharCode(0) + '*');
+    const key = `${shopId}\0${code}`;
+    const wildcard = targetByKey.get(shopId + '\0*');
     if (wildcard) seen.add(wildcard.appShopId + String.fromCharCode(0) + '*');
     const target = targetByKey.get(key) ?? wildcard;
     if (!target) { afterHash.update(`${fingerprintPrefix}${canonical}\n`); continue; }
@@ -286,7 +340,7 @@ export function transformSorianaStock(
     const snapshotKey = target.upc === '*' ? productKey + '|*' : productKey;
     seen.add(target.appShopId + '\0' + target.upc);
     rowsTargeted++;
-    if (!numeric) throw new Error(`Line ${Math.floor(index / 2) + 1}: invalid stock for UPC ${columns[1]}`);
+    if (!numeric) throw new Error(`Line ${lineNumber}: invalid stock for UPC ${upc}`);
     const stock = Number(raw);
     const needsOutputHistory = historyTargets.has(target);
     if (needsOutputHistory) recordSnapshotValue(inputSnapshot, snapshotKey, canonical);
@@ -298,37 +352,26 @@ export function transformSorianaStock(
       continue;
     }
     const custom = target.overrides?.find(rule => matchesStockOverride(stock, rule));
-    if (custom) {
-      const after = applyStockOverride(stock, custom);
-      const replacement = String(after);
-      afterHash.update(`${fingerprintPrefix}${after}\n`);
-      if (stock !== after) {
-        if (needsOutputHistory) recordSnapshotValue(outputSnapshot, snapshotKey, replacement);
-        columns[stockColumn] = replacement;
-        parts[index] = columns.join('|');
-        rowsChanged++;
-        customChanges++;
-        if (samples.length < 20) samples.push({ line: Math.floor(index / 2) + 1, appShopId: columns[0], upc: columns[1], before: raw, after: replacement });
-      }
-      continue;
-    }
-    const matchIndex = rules.findIndex(rule => stock > rule.above);
-    if (matchIndex < 0) { afterHash.update(`${fingerprintPrefix}${stock}\n`); continue; }
-    const replacement = String(rules[matchIndex].setTo);
-    afterHash.update(`${fingerprintPrefix}${rules[matchIndex].setTo}\n`);
-    if (stock === rules[matchIndex].setTo) continue;
+    const matchIndex = custom ? -1 : rules.findIndex(rule => stock > rule.above);
+    const after = custom ? applyStockOverride(stock, custom) : (rules[matchIndex]?.setTo ?? stock);
+    const replacement = String(after);
+    afterHash.update(`${fingerprintPrefix}${replacement}\n`);
+    if (stock === after) continue;
+    if (!/^\d+(?:\.\d+)?$/.test(replacement)) throw new Error(`El nuevo stock de la fila ${lineNumber} excede la precisión admitida.`);
     if (needsOutputHistory) recordSnapshotValue(outputSnapshot, snapshotKey, replacement);
-    columns[stockColumn] = replacement;
-    parts[index] = columns.join('|');
-    byRule[matchIndex].count++;
+    columns[stockIndex] = columns[stockIndex].replace(raw, replacement);
+    parts[index] = columns.join(format.delimiter);
+    if (custom) customChanges++;
+    else byRule[matchIndex].count++;
     rowsChanged++;
-    if (samples.length < 20) samples.push({ line: Math.floor(index / 2) + 1, appShopId: columns[0], upc: columns[1], before: raw, after: replacement });
+    if (samples.length < 20) samples.push({ line: lineNumber, appShopId: shop, upc, before: raw, after: replacement });
   }
-  if (rowsRead === 0) throw new Error('The CSV has no product rows');
+  if (rowsRead === 0) throw new Error(strict ? 'El archivo debe incluir al menos un producto.' : 'The CSV has no product rows');
   for (const snapshot of [inputSnapshot, outputSnapshot]) {
     for (const values of Object.values(snapshot)) values.sort((a, b) => Number(a) - Number(b));
   }
-  return { output: parts.join(''), rowsRead, rowsTargeted, rowsExcluded, rowsChanged, rowsAlreadyAdjusted,
+  return { output: bom + parts.join(''), rowsRead, rowsTargeted, rowsExcluded, rowsChanged, rowsAlreadyAdjusted,
+    layoutSamples, layoutShopIds: [...layoutShopIds],
     customChanges, hasHeader, byRule, samples, inputSnapshot: compactSnapshot(inputSnapshot, compressHistory),
     outputSnapshot: compactSnapshot(outputSnapshot, compressHistory),
     missingTargets: targets.filter(target => !seen.has(`${target.appShopId}\0${target.upc}`)).slice(0, 20),

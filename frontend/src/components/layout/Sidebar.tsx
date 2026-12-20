@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef } from 'react';
 import { NavLink } from 'react-router-dom';
 import { useAuth } from '../../auth/AuthContext';
 import { useT } from '../../i18n';
-import { canStartTask, hasAnyPermission, hasPermission, sftpProcessingReadPermissions } from '../../auth/permissions';
+import { canStartTask, hasAnyPermission, hasPermission, sftpProcessingReadPermissions, stockControlReadPermissions } from '../../auth/permissions';
 import { useStoreOnboardingFeature } from '../../pages/integrations/useStoreOnboardingFeature';
 import { useSidebar } from './SidebarContext';
 
@@ -83,7 +83,8 @@ export default function Sidebar() {
   const isSA       = roles.includes('super_admin');
   const sftpAdmin = isSA || roles.includes('admin');
   const canSftpProcessing = sftpAdmin && hasAnyPermission(account, sftpProcessingReadPermissions);
-  const canStockAndDictionary = sftpAdmin && hasPermission(account, 'integrations.sftp_processing');
+  const canStock = sftpAdmin && hasAnyPermission(account, stockControlReadPermissions);
+  const canDictionary = sftpAdmin && hasPermission(account, 'integrations.sftp_processing');
   const canManageSftp = sftpAdmin && hasPermission(account, 'sftp_applications.manage');
   const can = (permission: string) => hasPermission(account, permission);
   const isStoreOnboardingOperator = roles.some(role => ['user', 'bpo', 'director', 'admin', 'super_admin'].includes(role));
@@ -188,7 +189,7 @@ export default function Sidebar() {
         </div>
       )}
 
-      {(hasAnyPermission(account, integrationPermissions) || showStoreOnboarding || canStockAndDictionary) && (
+      {(hasAnyPermission(account, integrationPermissions) || showStoreOnboarding || canStock) && (
         <div className="sidebar-section">
           <div className="sidebar-section-label">{t('nav.integrations')}</div>
           {can('integrations.forced_open') && <NavLink to="/integrations/auto-open" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
@@ -215,10 +216,10 @@ export default function Sidebar() {
           {can('integrations.promotions_sftp') && <NavLink to="/integrations/complex-promotions-sftp" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
             <IconLayers /> {t('nav.promotionsSftp')}
           </NavLink>}
-          {canStockAndDictionary && <NavLink to="/integrations/stock-control" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
+          {canStock && <NavLink to="/integrations/stock-control" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
             <IconGrid /> Control de stock
           </NavLink>}
-          {canStockAndDictionary && <NavLink to="/integrations/sftp-dictionary" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
+          {canDictionary && <NavLink to="/integrations/sftp-dictionary" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
             <IconClipboard /> Diccionario SFTP
           </NavLink>}
           {(isSA || roles.includes('admin')) && can('integrations.promotion_api.execute') && <NavLink to="/integrations/promo-manager" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>

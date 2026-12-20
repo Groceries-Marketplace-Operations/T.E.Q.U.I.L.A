@@ -872,6 +872,10 @@ model SftpDictionarySnapshot {
 }
 
 model SftpApplication {
+  stockLayout Json? @map("stock_layout")
+  stockLayoutVerifiedAt DateTime? @map("stock_layout_verified_at") @db.Timestamptz
+  stockControlEnabled Boolean @default(false) @map("stock_control_enabled")
+  stockItemRules StockControlItemRule[]
   dictionarySnapshot SftpDictionarySnapshot?
   sftpApiRules SftpApiRule[]
   id           String        @id @default(uuid()) @db.Uuid
@@ -3085,6 +3089,8 @@ model Invitation {
 
 
 model StockControlItemRule {
+  sftpApplicationId String @map("sftp_application_id") @db.Uuid
+  sftpApplication SftpApplication @relation(fields: [sftpApplicationId], references: [id], onDelete: Restrict)
   id            String    @id @default(uuid()) @db.Uuid
   groupId       String    @default(dbgenerated("gen_random_uuid()")) @map("group_id") @db.Uuid
   appShopId     String    @map("app_shop_id")
@@ -3102,7 +3108,7 @@ model StockControlItemRule {
   createdBy   Account? @relation("StockControlCreator", fields: [createdById], references: [id], onDelete: SetNull)
   updatedBy   Account? @relation("StockControlUpdater", fields: [updatedById], references: [id], onDelete: SetNull)
 
-  @@unique([appShopId, upc])
+  @@unique([sftpApplicationId, appShopId, upc], map: "stock_control_source_shop_upc_key")
   @@index([groupId, deletedAt])
   @@index([active, deletedAt])
   @@index([updatedAt])

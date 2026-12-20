@@ -1,3 +1,4 @@
+import { StockLayoutPreviewService } from './stock-layout-preview.service';
 import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Param, Patch, Post, Query, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ConfigService } from '@nestjs/config';
@@ -9,6 +10,7 @@ import { RolesGuard } from '../auth/guards/roles.guard';
 import { JwtUser } from '../auth/types/jwt-user.interface';
 import { PrismaService } from '../prisma/prisma.service';
 import { UpsertFileIntegrationRuleDto } from './dto/upsert-file-integration-rule.dto';
+import { resolveStockSource, stockSourceOptions, assertStockTargetsInSource } from './stock-source.util';
 import { dictionaryReport } from './sftp-dictionary-report';
 import { FileIntegrationsService } from './file-integrations.service';
 import { normalizeStockTargets, StockOverrideRule, transformSorianaStock } from './stock-transform.util';
@@ -23,7 +25,14 @@ export class FileIntegrationsController {
     private readonly permissionAccess: PermissionAccessService,
     private readonly config: ConfigService,
     private readonly stockItems: StockControlItemService,
+    private readonly stockLayoutPreview?: StockLayoutPreviewService,
   ) {}
+
+  @Get('stock-sources')
+  async stockSources(@CurrentUser() user: JwtUser) {
+    await this.assertKindAccess(user, FileIntegrationKind.stock_transform);
+    return stockSourceOptions(this.prisma);
+  }
 
   @Get('stock-items')
   async stockItemsList(
@@ -31,64 +40,65 @@ export class FileIntegrationsController {
     @Query('page') page: unknown = 1,
     @Query('search') search: unknown = '',
     @Query('status') status: unknown = 'all',
+    @Query('sftpApplicationId') sftpApplicationId?: string,
   ) {
     await this.assertKindAccess(user, FileIntegrationKind.stock_transform);
     const filters = parseStockListFilters(page, search, status);
-    return this.stockItems.list(filters.page, filters.search, filters.status);
+    return this.stockItems.list(filters.page, filters.search, filters.status, sftpApplicationId);
   }
 
   @Get('stock-items/engine')
-  async stockEngine(@CurrentUser() user: JwtUser) {
+  async stockEngine(@CurrentUser() user: JwtUser, @Query('sftpApplicationId') sftpApplicationId?: string) {
     await this.assertKindAccess(user, FileIntegrationKind.stock_transform);
-    return this.stockItems.engine();
+    return this.stockItems.engine(sftpApplicationId);
   }
 
   @Patch('stock-items/engine')
-  async setStockEngine(@CurrentUser() user: JwtUser, @Body() body: { enabled?: boolean; runTimes?: string[] }) {
+  async setStockEngine(@CurrentUser() user: JwtUser, @Body() body: { enabled?: boolean; runTimes?: string[] }, @Query('sftpApplicationId') sftpApplicationId?: string) {
     await this.assertKindAccess(user, FileIntegrationKind.stock_transform, 'configure');
-    return this.stockItems.configureEngine(body ?? {}, user.id);
+    return this.stockItems.configureEngine(body ?? {}, user.id, sftpApplicationId);
   }
 
   @Get('stock-items/:id')
-  async stockItem(@Param('id') id: string, @CurrentUser() user: JwtUser) {
+  async stockItem(@Param('id') id: string, @CurrentUser() user: JwtUser, @Query('sftpApplicationId') sftpApplicationId?: string) {
     await this.assertKindAccess(user, FileIntegrationKind.stock_transform);
-    return this.stockItems.get(id);
+    return this.stockItems.get(id, sftpApplicationId);
   }
 
   @Post('stock-items/check')
   async checkStockItem(@CurrentUser() user: JwtUser,
     @Body() body: { appShopId?: string; appShopIds?: string[]; upc?: string; upcs?: string[];
       conditions?: StockOverrideRule[];
-      active?: boolean; groupId?: string }) {
+      active?: boolean; groupId?: string }, @Query('sftpApplicationId') sftpApplicationId?: string) {
     await this.assertKindAccess(user, FileIntegrationKind.stock_transform, 'configure');
-    return this.stockItems.check(body, body.groupId);
+    return this.stockItems.check(body, body.groupId, sftpApplicationId);
   }
 
   @Post('stock-items')
   async createStockItem(@CurrentUser() user: JwtUser,
-    @Body() body: { appShopId?: string; appShopIds?: string[]; upc?: string; upcs?: string[]; conditions?: StockOverrideRule[]; active?: boolean }) {
+    @Body() body: { appShopId?: string; appShopIds?: string[]; upc?: string; upcs?: string[]; conditions?: StockOverrideRule[]; active?: boolean }, @Query('sftpApplicationId') sftpApplicationId?: string) {
     await this.assertKindAccess(user, FileIntegrationKind.stock_transform, 'configure');
-    return this.stockItems.create(body, user.id);
+    return this.stockItems.create(body, user.id, sftpApplicationId);
   }
 
   @Post('stock-items/bulk')
   async createStockItemsBulk(@CurrentUser() user: JwtUser,
-    @Body() body: { shopIds?: string[]; upc?: string; upcs?: string[]; conditions?: StockOverrideRule[]; active?: boolean }) {
+    @Body() body: { shopIds?: string[]; upc?: string; upcs?: string[]; conditions?: StockOverrideRule[]; active?: boolean }, @Query('sftpApplicationId') sftpApplicationId?: string) {
     await this.assertKindAccess(user, FileIntegrationKind.stock_transform, 'configure');
-    return this.stockItems.createBulk(body, user.id);
+    return this.stockItems.createBulk(body, user.id, sftpApplicationId);
   }
 
   @Patch('stock-items/:id')
   async updateStockItem(@Param('id') id: string, @CurrentUser() user: JwtUser,
-    @Body() body: { appShopId?: string; appShopIds?: string[]; upc?: string; upcs?: string[]; conditions?: StockOverrideRule[]; active?: boolean }) {
+    @Body() body: { appShopId?: string; appShopIds?: string[]; upc?: string; upcs?: string[]; conditions?: StockOverrideRule[]; active?: boolean }, @Query('sftpApplicationId') sftpApplicationId?: string) {
     await this.assertKindAccess(user, FileIntegrationKind.stock_transform, 'configure');
-    return this.stockItems.update(id, body, user.id);
+    return this.stockItems.update(id, body, user.id, sftpApplicationId);
   }
 
   @Delete('stock-items/:id')
-  async deleteStockItem(@Param('id') id: string, @CurrentUser() user: JwtUser) {
+  async deleteStockItem(@Param('id') id: string, @CurrentUser() user: JwtUser, @Query('sftpApplicationId') sftpApplicationId?: string) {
     await this.assertKindAccess(user, FileIntegrationKind.stock_transform, 'configure');
-    return this.stockItems.remove(id, user.id);
+    return this.stockItems.remove(id, user.id, sftpApplicationId);
   }
 
   @Get('sftp-options')
@@ -112,7 +122,10 @@ export class FileIntegrationsController {
 
   @Get('sftp-dictionary')
   async dictionary(@CurrentUser() user: JwtUser) {
-    await this.assertKindAccess(user, FileIntegrationKind.stock_transform);
+    if (!user.roles.some(role => role === AccountRole.admin || role === AccountRole.super_admin)
+        || !(await this.permissionAccess.can(user, ['integrations.sftp_processing']))) {
+      throw new ForbiddenException('You do not have permission to access the SFTP dictionary');
+    }
     const accounts = await this.prisma.sftpApplication.findMany({
       where: { deletedAt: null },
       select: {
@@ -157,13 +170,11 @@ export class FileIntegrationsController {
   }
 
   @Get('stock-shops')
-  async stockShops(@CurrentUser() user: JwtUser) {
+  async stockShops(@CurrentUser() user: JwtUser, @Query('sftpApplicationId') sftpApplicationId?: string) {
     await this.assertKindAccess(user, FileIntegrationKind.stock_transform);
+    const source = await resolveStockSource(this.prisma, sftpApplicationId);
     return this.prisma.shop.findMany({
-      where: { deletedAt: null, brand: { deletedAt: null, country: 'MX', OR: [
-        { brandName: { contains: 'Soriana', mode: 'insensitive' } },
-        { brandName: { contains: 'City Club', mode: 'insensitive' } },
-      ] } },
+      where: { deletedAt: null, brandId: { in: source.brands.map(b => b.id) } },
       select: { id: true, shopId: true, appShopId: true, name: true, city: true,
         brand: { select: { brandName: true } } },
       orderBy: { appShopId: 'asc' },
@@ -198,35 +209,48 @@ export class FileIntegrationsController {
     return this.service.stockRule(id);
   }
 
+  @Post('stock-layout-preview')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 12 * 1024 * 1024 } }))
+  async previewLayout(@CurrentUser() user: JwtUser, @UploadedFile() file?: Express.Multer.File,
+    @Query('sftpApplicationId') sftpApplicationId?: string) {
+    await this.assertKindAccess(user, FileIntegrationKind.stock_transform, 'configure');
+    if (!sftpApplicationId) throw new BadRequestException('Selecciona una cuenta SFTP.');
+    return this.stockLayoutPreview!.preview(sftpApplicationId, file);
+  }
+
   @Post('stock-preview')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 12 * 1024 * 1024 } }))
   async stockPreview(
     @CurrentUser() user: JwtUser,
     @UploadedFile() file: Express.Multer.File,
     @Body() body: { stockRules?: string; stockTargets?: string },
+    @Query('sftpApplicationId') sftpApplicationId?: string,
   ) {
     await this.assertKindAccess(user, FileIntegrationKind.stock_transform, 'configure');
-    if (!file?.buffer) throw new BadRequestException('Select a Soriana CSV file');
+    if (!file?.buffer) throw new BadRequestException('Selecciona un archivo CSV de stock');
     let rules: unknown;
     let targets: unknown;
     try { rules = JSON.parse(body.stockRules ?? '[]'); targets = JSON.parse(body.stockTargets ?? ''); }
     catch { throw new BadRequestException('Invalid stock rule or target JSON'); }
     try {
       const normalizedTargets = normalizeStockTargets(targets);
+      const source = await resolveStockSource(this.prisma, sftpApplicationId);
+      assertStockTargetsInSource(source, normalizedTargets.map(t => t.appShopId));
       const wildcardShops = normalizedTargets.filter(target => target.upc === '*').map(target => target.appShopId);
       const specific = wildcardShops.length ? await this.prisma.stockControlItemRule.findMany({
-        where: { appShopId: { in: wildcardShops }, upc: { not: '*' }, active: true, deletedAt: null },
+        where: { sftpApplicationId: source.id, appShopId: { in: wildcardShops }, upc: { not: '*' }, active: true, deletedAt: null },
         select: { appShopId: true, upc: true },
       }) : [];
       const excluded = new Set((specific.length ? normalizeStockTargets(specific) : [])
         .map(row => row.appShopId + String.fromCharCode(0) + row.upc));
-      const result = transformSorianaStock(file.buffer.toString('utf8'), rules, normalizedTargets, 5, null, excluded);
+      const result = transformSorianaStock(file.buffer.toString('utf8'), rules, normalizedTargets,
+        source.stockLayout.stockColumn - 1, null, excluded, source.stockLayout);
       return { rowsRead: result.rowsRead, rowsChanged: result.rowsChanged, rowsExcluded: result.rowsExcluded,
         rowsTargeted: result.rowsTargeted, missingTargetCount: result.missingTargetCount,
         missingTargets: result.missingTargets, hasHeader: result.hasHeader,
         byRule: result.byRule, customChanges: result.customChanges, samples: result.samples };
     } catch (error) {
-      throw new BadRequestException(error instanceof Error ? error.message : 'Invalid Soriana CSV');
+      throw new BadRequestException(error instanceof Error ? error.message : 'Archivo CSV de stock inválido');
     }
   }
 
@@ -308,6 +332,7 @@ export class FileIntegrationsController {
       : 'integrations.custom';
     const suffix = action === 'view' ? '' : `.${action}`;
     const allowedPermissions = [basePermission + suffix];
+    if (kind === FileIntegrationKind.stock_transform) allowedPermissions.push('integrations.stock_control' + suffix);
     if (kind === FileIntegrationKind.price_filter) {
       allowedPermissions.push('integrations.sftp_filters' + suffix);
     }

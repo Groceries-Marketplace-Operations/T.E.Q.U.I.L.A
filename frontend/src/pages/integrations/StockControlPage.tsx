@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
 import Topbar from '../../components/layout/Topbar';
-import { fileIntegrationsApi } from '../../api';
+import { fileIntegrationsApi, type StockLayoutPreview, type StockSource } from '../../api';
 import { useAuth } from '../../auth/AuthContext';
-import { hasPermission } from '../../auth/permissions';
+import { hasAnyPermission, hasPermission } from '../../auth/permissions';
 import './stock-dictionary.css';
 
 type Condition = { operator: 'eq' | 'gt' | 'gte' | 'lte' | 'any'; value: number; setTo: number;
@@ -37,6 +38,9 @@ function mexicoStamp(value?: string | null) {
 function normalizeUpc(value: string) {
   const trimmed = value.trim();
   return /^\d+\.0+$/.test(trimmed) ? trimmed.replace(/\.0+$/, '') : trimmed;
+}
+function appIdKey(value: string) {
+  return value.trim().replace(/^0+(?=\d)/, '');
 }
 
 function StockRuleIllustration() {
@@ -178,10 +182,188 @@ function StockRuleSimulator({ appShopIds, upcs, conditions, active, ready, shops
   </section>;
 }
 
+function sourceText(value: string) {
+  return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+}
+
+function StockSourcePicker({ sources, value, onSelect, disabled }: {
+  sources: StockSource[]; value: string; onSelect: (id: string) => void; disabled?: boolean;
+}) {
+  const [search, setSearch] = useState('');
+  const term = sourceText(search);
+  const matches = sources.filter(source => sourceText(source.name).includes(term)
+    || source.brands.some(brand => sourceText(brand.brandName).includes(term)));
+  const selected = sources.find(source => source.id === value);
+  return <section className="stock-sources card" aria-label="Origen de los archivos de stock">
+    <div className="stock-sources-heading">
+      <h2>Cuenta SFTP</h2>
+      <input type="search" aria-label="Buscar cuenta SFTP o marca" placeholder="Buscar por cuenta o marca…"
+        value={search} onChange={event => setSearch(event.target.value)} />
+    </div>
+    <div className="stock-source-options">
+      {matches.map(source => <button key={source.id} type="button" aria-pressed={value === source.id}
+        disabled={disabled} onClick={() => onSelect(source.id)}>
+        <span className="stock-source-name"><strong>{source.name}</strong>
+          <small>{source.shopCount.toLocaleString('es-MX')} {source.shopCount === 1 ? 'tienda' : 'tiendas'}</small>
+        </span>
+        <span className="stock-source-brands">{source.brands.map(brand => brand.brandName).join(' · ') || 'Sin marcas vinculadas'}</span>
+      </button>)}
+    </div>
+    {!matches.length && <p role="status">No encontramos esa cuenta ni esa marca. Prueba con otro nombre.</p>}
+    {selected && !matches.includes(selected) && <p role="status">Sigues en {selected.name}. Selecciona una cuenta para cambiar de origen.</p>}
+  </section>;
+}
+
+function StockChangeSamples({ samples }: Pick<Preview, 'samples'>) {
+  if (!samples.length) return null;
+  return <div className="stock-table-wrap"><table aria-label="Ejemplos de cambios de stock">
+    <thead><tr><th>Fila</th><th>App Shop ID</th><th>UPC</th><th>Antes</th><th>Después</th></tr></thead>
+    <tbody>{samples.map(sample => <tr key={sample.line}>
+      <td>{sample.line}</td><td>{sample.appShopId}</td><td>{sample.upc}</td><td>{sample.before}</td><td>{sample.after}</td>
+    </tr>)}</tbody>
+  </table></div>;
+}
+
+function StockLayoutPanel({ source, canConfigure, working, setWorking }: {
+  source: StockSource; canConfigure: boolean; working: string; setWorking: (value: string) => void;
+}) {
+  const { account } = useAuth();
+  const qc = useQueryClient();
+  const [useLocal, setUseLocal] = useState(false);
+  const [file, setFile] = useState<File | null>(null);
+  const [result, setResult] = useState<StockLayoutPreview | null>(null);
+  const [error, setError] = useState('');
+  const layout = source.stockLayout;
+  const verifiedAt = source.stockLayoutVerifiedAt;
+  const canManage = account?.roles.includes('super_admin');
+  const canReadDictionary = hasPermission(account, 'integrations.sftp_processing');
+  function resetSample() {
+    setResult(null); setError(''); setFile(null);
+  }
+  async function verify() {
+    if (!canConfigure || working || (useLocal && !file)) return;
+    if (useLocal && file && file.size > 12 * 1024 * 1024) {
+      setError('El archivo supera el límite de 12 MB. Elige una muestra más pequeña.'); return;
+    }
+    setWorking('layout'); setError(''); setResult(null);
+    try {
+      const { data } = await fileIntegrationsApi.stockLayoutPreview(source.id, useLocal && file ? file : undefined);
+      setResult(data);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['stock-sources'] }),
+        qc.invalidateQueries({ queryKey: ['stock-engine', source.id] }),
+        qc.invalidateQueries({ queryKey: ['sftp-applications'] }),
+      ]);
+    } catch (err) { setError(errorMessage(err)); }
+    finally { setWorking(''); }
+  }
+  if (!layout) return <div className="stock-notice">Aún no se pudo consultar el formato de {source.name}. Vuelve a cargar la página.</div>;
+  return <section className="card stock-layout" aria-label="Prueba preliminar del formato de stock">
+    <div className="stock-layout-heading">
+      <h2>Prueba preliminar · {source.name}</h2>
+      <span className={verifiedAt ? 'stock-layout-verified' : 'stock-layout-pending'}>
+        {verifiedAt ? `Última validación correcta · ${stamp(verifiedAt)}` : 'Pendiente de validación'}
+      </span>
+    </div>
+    <dl className="stock-layout-fields">
+      <div><dt>Tienda · App Shop ID</dt><dd>Columna {layout.shopColumn}</dd></div>
+      <div><dt>UPC</dt><dd>Columna {layout.upcColumn}</dd></div>
+      <div><dt>Stock</dt><dd>Columna {layout.stockColumn}</dd></div>
+      <div><dt>Formato</dt><dd>{layout.columnCount} columnas · {layout.delimiter === '\t' ? 'tabulador' : `separador «${layout.delimiter}»`}</dd></div>
+    </dl>
+    <div className="stock-layout-help">
+      {canManage ? <span>Para cambiar las columnas, ve a <Link to={`/sftp-applications?q=${encodeURIComponent(source.name)}`} target="_blank" rel="noopener">Aplicaciones SFTP</Link> → Configurar marcas y stock.</span>
+        : <span>Solo un superadministrador puede cambiar las columnas y el separador.</span>}
+      {canReadDictionary && <Link to="/integrations/sftp-dictionary" target="_blank" rel="noopener">Consultar Diccionario SFTP</Link>}
+    </div>
+    {canConfigure && <>
+      <div className="stock-layout-controls">
+        <label>Archivo de prueba
+          <select value={useLocal ? 'local' : 'sftp'} disabled={Boolean(working)}
+            onChange={event => { setUseLocal(event.target.value === 'local'); resetSample(); }}>
+            <option value="sftp">Archivo más reciente de hoy en el SFTP</option>
+            <option value="local">CSV de mi equipo</option>
+          </select>
+        </label>
+        {useLocal && <label>CSV de una tienda de {source.name} · UTF-8 · máximo 12 MB
+          <input type="file" accept=".csv,.txt,text/csv,text/plain" disabled={Boolean(working)}
+            onChange={event => { resetSample(); setFile(event.target.files?.[0] ?? null); }} />
+        </label>}
+        <button type="button" className="btn btn-primary" disabled={Boolean(working) || !source.shopCount || (useLocal && !file)} onClick={verify}>
+          {working === 'layout' ? 'Comprobando…' : 'Comprobar columnas'}
+        </button>
+      </div>
+      <p>La prueba identifica tiendas, comprueba las columnas y guarda la fecha de validación si el formato es correcto. Los archivos y el stock quedan intactos.</p>
+      <div aria-live="polite">
+        {error && <div className="stock-error" role="alert">No se pudo completar la prueba. {error}</div>}
+        {result && <div className="stock-layout-result">
+          <div className={result.verified ? 'stock-layout-verified' : 'stock-error'}>
+            <strong>{result.verified ? 'Prueba correcta. ' : 'Revisa el archivo o las columnas. '}</strong>{result.message}
+          </div>
+          {result.fileName && <p><strong>{result.fileName}</strong> · {result.rowsRead.toLocaleString('es-MX')} {result.rowsRead === 1 ? 'fila leída' : 'filas leídas'} · {result.matchedShops.toLocaleString('es-MX')} {result.matchedShops === 1 ? 'tienda identificada' : 'tiendas identificadas'} · {result.hasHeader ? 'Con encabezado' : 'Sin encabezado'}</p>}
+          {result.samples.length > 0 && <>
+            {!result.hasHeader && <p className="stock-layout-pending">El archivo no tiene encabezado. Antes de activar el control, compara la muestra con el archivo original. Comprueba que los UPC sean códigos de producto y que el stock muestre unidades. Revisa que ninguna de esas columnas contenga precios.</p>}
+            <div className="stock-table-wrap"><table aria-label="Muestra de las columnas detectadas">
+              <thead><tr><th>App Shop ID · {layout.shopColumn}</th><th>UPC · {layout.upcColumn}</th><th>Stock · {layout.stockColumn}</th></tr></thead>
+              <tbody>{result.samples.map((row, index) => <tr key={index}><td>{row.appShopId}</td><td>{row.upc}</td><td>{row.stock}</td></tr>)}</tbody>
+            </table></div>
+          </>}
+          {result.verified && <div className="stock-layout-simulation">
+            <h3>Simulación de reglas activas · {source.name}</h3>
+            {result.simulation ? <>
+              <p>Filas que coinciden con las reglas <strong>{result.simulation.rowsTargeted.toLocaleString('es-MX')}</strong> · Filas que cambiarían de stock <strong>{result.simulation.rowsChanged.toLocaleString('es-MX')}</strong></p>
+              <StockChangeSamples samples={result.simulation.samples} />
+              <p>La simulación no aplica cambios ni inicia el control automático.</p>
+            </> : <p>Esta cuenta todavía no tiene reglas activas. Puedes simular las condiciones en el editor antes de guardar una regla.</p>}
+          </div>}
+        </div>}
+        {(error || result?.verified === false) && !useLocal && <div className="stock-layout-help">
+          <span>Si el SFTP está vacío o no tiene archivos recientes, usa una muestra de esta cuenta.</span>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setUseLocal(true); resetSample(); }}>Elegir CSV de mi equipo</button>
+        </div>}
+        {(error || result?.verified === false) && verifiedAt && <p>La última validación correcta sigue vigente. Revisa esta muestra antes de aplicar cambios.</p>}
+      </div>
+    </>}
+  </section>;
+}
+
 export default function StockControlPage() {
+  const sources = useQuery({
+    queryKey: ['stock-sources'],
+    refetchOnWindowFocus: 'always',
+    queryFn: () => fileIntegrationsApi.stockSources().then(result => result.data),
+  });
+  return <><Topbar breadcrumb={[{ label: 'Integrations' }, { label: 'Control de stock' }]} />
+    <main className="main-content stock-page">
+      <header className="stock-heading"><div><h1>Control de stock</h1>
+        <p>Elige la cuenta de tu marca para consultar sus tiendas, reglas y horarios.</p></div></header>
+      {sources.isPending ? <p role="status">Cargando cuentas de stock…</p>
+        : !sources.data ? <div className="stock-error" role="alert">No se pudieron cargar las cuentas SFTP.
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => sources.refetch()}>Reintentar</button></div>
+        : !sources.data.length ? <div className="stock-notice">No hay cuentas disponibles. Un administrador puede habilitar una cuenta de catálogo en Aplicaciones SFTP → Configurar marcas y stock.</div>
+        : <StockAccounts sources={sources.data} />}
+    </main></>;
+}
+
+function StockAccounts({ sources }: { sources: StockSource[] }) {
+  const [id, setId] = useState(sources[0].id);
+  const source = sources.find(item => item.id === id);
+  if (!source) return <>
+    <div className="stock-notice">La cuenta anterior ya no está disponible. Selecciona otra para continuar.</div>
+    <StockSourcePicker value="" sources={sources} onSelect={setId} />
+  </>;
+  // Remount the editor, CSV input and simulator together on every account change.
+  return <StockWorkspace key={source.id} source={source} sources={sources} onSelect={setId} />;
+}
+
+function StockWorkspace({ source, sources, onSelect }: {
+  source: StockSource; sources: StockSource[]; onSelect: (id: string) => void;
+}) {
   const qc = useQueryClient();
   const { account } = useAuth();
-  const canConfigure = hasPermission(account, 'integrations.sftp_processing.configure');
+  const canConfigure = hasAnyPermission(account, ['integrations.stock_control.configure', 'integrations.sftp_processing.configure']);
+  const sourceId = source.id;
+  const layoutVerified = Boolean(source.stockLayout && source.stockLayoutVerifiedAt);
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('all');
   const [page, setPage] = useState(1);
@@ -196,6 +378,7 @@ export default function StockControlPage() {
   const [previewFile, setPreviewFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [working, setWorking] = useState('');
+  const [rulesRevision, setRulesRevision] = useState(0);
   const [feedback, setFeedback] = useState('');
   const [check, setCheck] = useState<RuleCheck | null>(null);
   const [checkedKey, setCheckedKey] = useState('');
@@ -207,13 +390,15 @@ export default function StockControlPage() {
   const [scheduleError, setScheduleError] = useState('');
   const editorRef = useRef<HTMLDivElement>(null);
 
-  const catalog = useQuery<Catalog>({ queryKey: ['stock-items', page, search, status],
-    queryFn: () => fileIntegrationsApi.stockItems(page, search, status).then(result => result.data), refetchInterval: 15000 });
-  const selected = useQuery<ItemRule>({ queryKey: ['stock-item', selectedId],
-    queryFn: () => fileIntegrationsApi.stockItem(selectedId!).then(result => result.data), enabled: Boolean(selectedId && !creating) });
-  const engine = useQuery<Engine>({ queryKey: ['stock-engine'],
-    queryFn: () => fileIntegrationsApi.stockEngine().then(result => result.data), refetchInterval: 15000 });
-  const shops = useQuery<Shop[]>({ queryKey: ['stock-shops'], queryFn: () => fileIntegrationsApi.stockShops().then(result => result.data) });
+  const catalog = useQuery<Catalog>({ queryKey: ['stock-items', sourceId, page, search, status],
+    queryFn: () => fileIntegrationsApi.stockItems(sourceId, page, search, status).then(result => result.data), refetchInterval: 15000 });
+  const selected = useQuery<ItemRule>({ queryKey: ['stock-item', sourceId, selectedId],
+    queryFn: () => fileIntegrationsApi.stockItem(sourceId, selectedId!).then(result => result.data), enabled: Boolean(selectedId && !creating) });
+  const engine = useQuery<Engine>({ queryKey: ['stock-engine', sourceId],
+    queryFn: () => fileIntegrationsApi.stockEngine(sourceId).then(result => result.data), refetchInterval: 15000 });
+  const canToggleEngine = canConfigure && Boolean(engine.data?.id)
+    && (engine.data?.enabled || (layoutVerified && engine.data?.canEnable));
+  const shops = useQuery<Shop[]>({ queryKey: ['stock-shops', sourceId], queryFn: () => fileIntegrationsApi.stockShops(sourceId).then(result => result.data) });
   const rule = creating ? undefined : selected.data;
   const persistedTimesKey = (engine.data?.runTimes ?? []).join('|');
 
@@ -227,38 +412,39 @@ export default function StockControlPage() {
     if (!rule) return;
     setShopIdsText(rule.appShopIds.join('\n')); setUpcsText(rule.upcs.join('\n'));
     setConditions(Array.isArray(rule.conditions) ? rule.conditions : []);
-    setActive(rule.active); setPreview(null); setFeedback('');
+    setActive(rule.active); setPreview(null); setPreviewShopId(''); setPreviewFile(null); setShopSearch(''); setFeedback('');
   }, [rule?.id]);
   useEffect(() => {
     if (creating || selectedId) editorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, [creating, selectedId]);
 
   const shopMatches = useMemo(() => (shops.data ?? []).filter(shop => {
-    const term = shopSearch.trim().toLowerCase();
-    return term && (shop.appShopId + ' ' + shop.shopId + ' ' + (shop.name ?? '') + ' ' + (shop.city ?? '') + ' ' + shop.brand.brandName).toLowerCase().includes(term);
+    const term = sourceText(shopSearch);
+    return term && sourceText([shop.appShopId, shop.shopId, shop.name, shop.city, shop.brand.brandName].join(' ')).includes(term);
   }).slice(0, 10), [shops.data, shopSearch]);
-  const shopsByAppId = useMemo(() => new Map((shops.data ?? []).map(shop => [shop.appShopId, shop])), [shops.data]);
+  const shopsByAppId = useMemo(() => new Map((shops.data ?? []).map(shop => [appIdKey(shop.appShopId), shop])), [shops.data]);
   const shopsByShopId = useMemo(() => new Map((shops.data ?? []).map(shop => [shop.shopId, shop])), [shops.data]);
   const appIdCounts = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const shop of shops.data ?? []) counts.set(shop.appShopId, (counts.get(shop.appShopId) ?? 0) + 1);
+    for (const shop of shops.data ?? []) {
+      const id = appIdKey(shop.appShopId);
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
     return counts;
   }, [shops.data]);
   const enteredShopIds = useMemo(() => [...new Set(shopIdsText.split(/[\s,;|\\]+/).map(id => id.trim()).filter(Boolean))], [shopIdsText]);
   const selectedShops = useMemo(() => enteredShopIds.map(input => {
     const byShop = shopsByShopId.get(input);
-    const byApp = shopsByAppId.get(input);
+    const byApp = shopsByAppId.get(appIdKey(input));
     const match = byShop ?? byApp;
-    const ambiguous = Boolean(byShop && byApp && byShop.appShopId !== byApp.appShopId)
-      || Boolean(match && (appIdCounts.get(match.appShopId) ?? 0) > 1);
-    return { input, appShopId: match?.appShopId ?? (/^\d{1,9}$/.test(input) ? input.replace(/^0+(?=\d)/, '') : ''),
-      name: match?.name ?? '', unknown: !match, ambiguous };
+    const appShopId = match ? appIdKey(match.appShopId) : '';
+    const ambiguous = Boolean(byShop && byApp && byShop.id !== byApp.id) || (appIdCounts.get(appShopId) ?? 0) > 1;
+    return { input, appShopId, name: match?.name ?? '', ambiguous };
   }), [enteredShopIds, shopsByShopId, shopsByAppId, appIdCounts]);
   const appShopIds = useMemo(() => [...new Set(selectedShops.map(shop => shop.appShopId).filter(Boolean))], [selectedShops]);
-  const invalidShopIds = selectedShops.filter(shop => !shop.appShopId || !/^\d{1,30}$/.test(shop.input));
+  const invalidShopIds = selectedShops.filter(shop => !/^\d{1,30}$/.test(shop.appShopId) || !/^\d{1,30}$/.test(shop.input));
   const ambiguousShopIds = selectedShops.filter(shop => shop.ambiguous);
-  const duplicateShops = appShopIds.length !== selectedShops.length;
-  const unverifiedShops = selectedShops.filter(shop => shop.unknown && shop.appShopId);
+  const duplicateShops = appShopIds.length !== selectedShops.filter(shop => shop.appShopId).length;
   const pastedUpcs = useMemo(() => upcsText.split(/[\s,;|]+/).map(normalizeUpc).filter(Boolean), [upcsText]);
   const upcs = useMemo(() => [...new Set(pastedUpcs)], [pastedUpcs]);
   const allUpcs = upcs.length === 1 && upcs[0] === '*';
@@ -281,14 +467,14 @@ export default function StockControlPage() {
     })
     && new Set(conditions.map(item => item.operator === 'any' ? 'any' : item.operator + ':' + item.value)).size === conditions.length
     && !ambiguousBounds;
-  const valid = shops.isSuccess && appShopIds.length > 0 && appShopIds.length <= 1000
+  const valid = (creating || Boolean(rule)) && shops.isSuccess && appShopIds.length > 0 && appShopIds.length <= 1000
     && !invalidShopIds.length && !ambiguousShopIds.length && !duplicateShops
     && upcs.length > 0 && upcs.length <= 500 && !invalidUpcs.length && (!upcs.includes('*') || allUpcs)
     && appShopIds.length * upcs.length <= 10_000 && validConditions;
   const pageCount = Math.max(1, Math.ceil((catalog.data?.total ?? 0) / (catalog.data?.limit ?? 50)));
   const checkBody = { appShopIds, upcs, conditions, active, ...(rule ? { groupId: rule.id } : {}) };
-  const checkKey = JSON.stringify(checkBody);
-  const canSave = valid && !checkPending && checkedKey === checkKey && check?.valid === true;
+  const checkKey = JSON.stringify({ sourceId, ...checkBody });
+  const canSave = canConfigure && valid && !checkPending && checkedKey === checkKey && check?.valid === true;
   const chosenPreviewShopId = appShopIds.includes(previewShopId) ? previewShopId : appShopIds[0];
   const selectedRunTimes = scheduleMode === 'times' ? runTimes : [];
   const scheduleChanged = Boolean(engine.data) && selectedRunTimes.join('|') !== persistedTimesKey;
@@ -299,13 +485,23 @@ export default function StockControlPage() {
     let cancelled = false;
     setCheckPending(true);
     const timer = setTimeout(() => {
-      fileIntegrationsApi.checkStockItem(checkBody).then(result => {
+      fileIntegrationsApi.checkStockItem(sourceId, checkBody).then(result => {
         if (!cancelled) { setCheck(result.data); setCheckedKey(checkKey); }
       }).catch(error => { if (!cancelled) setCheckError(errorMessage(error)); })
         .finally(() => { if (!cancelled) setCheckPending(false); });
     }, 400);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [checkKey, valid, canConfigure]);
+  }, [sourceId, checkKey, valid, canConfigure]);
+
+  function changeSource(id: string) {
+    if (working || id === sourceId) return;
+    const editing = creating || Boolean(rule);
+    const unsaved = editing && (shopIdsText !== (rule?.appShopIds.join('\n') ?? '')
+      || upcsText !== (rule?.upcs.join('\n') ?? '') || active !== (rule?.active ?? true)
+      || JSON.stringify(conditions) !== JSON.stringify(rule?.conditions ?? []));
+    if ((unsaved || scheduleChanged) && !window.confirm(`¿Descartar los cambios sin guardar de ${source.name} y cambiar de cuenta?`)) return;
+    onSelect(id);
+  }
 
   function addShop(shop: Shop) {
     setShopIdsText(current => [...new Set([...current.split(/[\s,;|\\]+/).filter(Boolean), shop.shopId])].join('\n'));
@@ -323,22 +519,23 @@ export default function StockControlPage() {
 
   function resetForNew() {
     setCreating(true); setSelectedId(null); setShopIdsText(''); setUpcsText(''); setConditions([]);
-    setActive(true); setShopSearch(''); setPreview(null); setFeedback('');
+    setActive(true); setShopSearch(''); setPreview(null); setPreviewShopId(''); setPreviewFile(null); setFeedback('');
   }
   function updateCondition(index: number, patch: Partial<Condition>) {
     setConditions(current => current.map((item, at) => at === index ? { ...item, ...patch } : item)); setPreview(null);
   }
   async function refresh() {
-    await Promise.all([qc.invalidateQueries({ queryKey: ['stock-items'] }),
-      qc.invalidateQueries({ queryKey: ['stock-item'] }), qc.invalidateQueries({ queryKey: ['stock-engine'] })]);
+    await Promise.all([qc.invalidateQueries({ queryKey: ['stock-items', sourceId] }),
+      qc.invalidateQueries({ queryKey: ['stock-item', sourceId] }), qc.invalidateQueries({ queryKey: ['stock-engine', sourceId] })]);
   }
   async function save() {
     if (!canSave) return;
     setWorking('save'); setFeedback('');
     const payload = { appShopIds, upcs, conditions, active };
     try {
-      const result = rule ? await fileIntegrationsApi.updateStockItem(rule.id, payload)
-        : await fileIntegrationsApi.createStockItem(payload);
+      const result = rule ? await fileIntegrationsApi.updateStockItem(sourceId, rule.id, payload)
+        : await fileIntegrationsApi.createStockItem(sourceId, payload);
+      setRulesRevision(revision => revision + 1);
       setSelectedId(result.data.id); setCreating(false); setSearch(''); setStatus('all'); setPage(1);
       await refresh(); setFeedback(allUpcs
         ? `Regla guardada para todos los UPC de ${appShopIds.length} tienda(s). Se aplicará cuando el control automático esté activo.`
@@ -350,17 +547,17 @@ export default function StockControlPage() {
     if (!previewFile || !valid || !chosenPreviewShopId) return;
     setWorking('preview'); setFeedback(''); setPreview(null);
     try {
-      const result = await fileIntegrationsApi.stockPreview(previewFile,
+      const result = await fileIntegrationsApi.stockPreview(sourceId, previewFile,
         upcs.map(upc => ({ appShopId: chosenPreviewShopId, upc, overrides: conditions })));
       setPreview(result.data);
     } catch (error) { setFeedback(errorMessage(error)); }
     finally { setWorking(''); }
   }
   async function changeEngine() {
-    if (!engine.data) return;
+    if (!engine.data || !canToggleEngine || working) return;
     setWorking('engine'); setFeedback('');
     try {
-      await fileIntegrationsApi.setStockEngine({ enabled: !engine.data.enabled });
+      await fileIntegrationsApi.setStockEngine(sourceId, { enabled: !engine.data.enabled });
       await refresh(); setFeedback(engine.data.enabled ? 'Control automático en pausa.' : 'Control automático activado.');
     } catch (error) { setFeedback(errorMessage(error)); }
     finally { setWorking(''); }
@@ -377,7 +574,7 @@ export default function StockControlPage() {
     if (!engine.data?.id || !scheduleChanged || scheduleMode === 'times' && !runTimes.length) return;
     setWorking('schedule'); setFeedback(''); setScheduleError('');
     try {
-      await fileIntegrationsApi.setStockEngine({ runTimes: selectedRunTimes });
+      await fileIntegrationsApi.setStockEngine(sourceId, { runTimes: selectedRunTimes });
       await refresh(); setFeedback(scheduleMode === 'times'
         ? `Programación guardada: ${runTimes.length} horario(s) al día, hora de Ciudad de México.`
         : `Programación guardada: cada ${engine.data.intervalMinutes} minutos.`);
@@ -385,13 +582,14 @@ export default function StockControlPage() {
     finally { setWorking(''); }
   }
 
-  return <><Topbar breadcrumb={[{ label: 'Integrations' }, { label: 'Control de stock' }]} />
-    <main className="main-content stock-page">
-      <header className="stock-heading"><div><span className="stock-kicker">SORIANA</span><h1>Control de stock</h1>
-        <p>Una regla puede incluir varias tiendas y varios UPC. Las mismas condiciones se aplican a cada combinación.</p></div></header>
+  return <>
+      <StockSourcePicker sources={sources} value={sourceId} onSelect={changeSource} disabled={Boolean(working)} />
+      {shops.isSuccess && !shops.data.length && <div className="stock-notice">No hay tiendas disponibles en {source.name}. Revisa las marcas vinculadas antes de crear reglas.</div>}
+      <StockLayoutPanel key={JSON.stringify([source.stockLayout, source.brands, rulesRevision])} source={source} canConfigure={canConfigure}
+        working={working} setWorking={setWorking} />
       <div className="stock-workspace"><section className="card stock-catalog" aria-label="Tabla de reglas de stock">
-        <div className="stock-catalog-head"><div><h2>Todas las reglas</h2><p>{catalog.data?.total.toLocaleString('es-MX') ?? '…'} {catalog.data?.total === 1 ? 'regla' : 'reglas'} · {catalog.data?.limit ?? 50} por página</p></div>
-          {canConfigure && <button type="button" className="btn btn-primary btn-sm" onClick={resetForNew}>+ Nueva regla</button>}</div>
+        <div className="stock-catalog-head"><div><h2>Reglas de {source.name}</h2><p>{catalog.data?.total.toLocaleString('es-MX') ?? '…'} {catalog.data?.total === 1 ? 'regla' : 'reglas'} · {catalog.data?.limit ?? 50} por página</p></div>
+          {canConfigure && <button type="button" className="btn btn-primary btn-sm" disabled={!shops.isSuccess || !shops.data.length || Boolean(working) || creating} onClick={resetForNew}>+ Nueva regla</button>}</div>
         <div className="stock-catalog-filters">
           <label>Buscar por tienda, ID, UPC o responsable<input value={search} placeholder="Escribe para buscar…" onChange={event => { setSearch(event.target.value); setPage(1); setSelectedId(null); }} /></label>
           <label>Estado<select value={status} onChange={event => { setStatus(event.target.value); setPage(1); setSelectedId(null); }}>
@@ -399,18 +597,18 @@ export default function StockControlPage() {
         </div>
         <div className="stock-table-wrap stock-rules-table-wrap"><table><thead><tr><th>Tiendas</th><th>UPC y alcance</th><th>Cuando coincide</th><th>Estado</th><th>Responsable / cambio</th><th></th></tr></thead>
           <tbody>{catalog.data?.data.map(item => {
-            const names = item.appShopIds.map(id => shopsByAppId.get(id)?.name ?? `Tienda ${id}`);
+            const names = item.appShopIds.map(id => shopsByAppId.get(appIdKey(id))?.name ?? `Tienda ${id}`);
             return <tr key={item.id} className={item.id === selectedId && !creating ? 'stock-selected-row' : ''}>
               <td><strong>{item.appShopIds.length === 1 ? names[0] : `${item.appShopIds.length} tiendas`}</strong><small>{names.slice(0, 2).join(' · ')}{names.length > 2 ? ` · +${names.length - 2}` : ''}</small></td>
               <td><strong>{item.upcs.length === 1 && item.upcs[0] === '*' ? `Todos los UPC · ${item.appShopIds.length} tiendas` : `${item.upcs.length} UPC · ${item.targetCount} pares`}</strong><div className="stock-upc-preview">{item.upcs.slice(0, 3).map(upc => <span key={upc}>{upc === '*' ? 'Todos los UPC' : upc}</span>)}{item.upcs.length > 3 && <span>+{item.upcs.length - 3}</span>}</div></td>
               <td><span className="stock-condition-summary" title={conditionText(item.conditions)}>{conditionText(item.conditions)}</span></td>
               <td><span className={item.active ? 'stock-status active' : 'stock-status'}>{item.active ? 'Activa' : 'En pausa'}</span></td>
               <td>{item.responsible?.name ?? 'Sin asignar'}<small>{stamp(item.updatedAt)}</small></td>
-              <td><button type="button" className="btn btn-secondary btn-sm" onClick={() => { setCreating(false); setSelectedId(item.id); setFeedback(''); }}>Ver / editar</button></td>
+              <td><button type="button" className="btn btn-secondary btn-sm" disabled={Boolean(working)} onClick={() => { setCreating(false); setSelectedId(item.id); setFeedback(''); }}>{canConfigure ? 'Ver / editar' : 'Ver regla'}</button></td>
             </tr>;
           })}</tbody></table>
           {catalog.isLoading && <p>Cargando reglas…</p>}
-          {!catalog.isLoading && !catalog.data?.data.length && <p>No hay reglas con estos filtros.</p>}
+          {catalog.isSuccess && !catalog.data.data.length && <p>{search || status !== 'all' ? 'No hay reglas con estos filtros.' : `Aún no hay reglas para ${source.name}.`}</p>}
         </div>
         <div className="stock-catalog-pages"><span>Mostrando {catalog.data?.data.length ?? 0} de {catalog.data?.total ?? 0}</span>
           <div><button type="button" disabled={page <= 1} onClick={() => { setPage(page - 1); setSelectedId(null); }}>Anterior</button>
@@ -418,18 +616,18 @@ export default function StockControlPage() {
             <button type="button" disabled={page >= pageCount} onClick={() => { setPage(page + 1); setSelectedId(null); }}>Siguiente</button></div></div>
       </section><div className="stock-editor" ref={editorRef}>
       <div className="stock-summary stock-summary-compact">
-        <div className="card"><small>Reglas / objetivos guardados</small><strong>{catalog.data?.total.toLocaleString('es-MX') ?? '—'} / {catalog.data?.totalProducts.toLocaleString('es-MX') ?? '—'}</strong><span>Una tienda completa usa un solo objetivo guardado</span></div>
-        <div className="card"><small>Control automático</small><strong>{engine.data?.enabled ? 'Activo' : 'En pausa'}</strong>
-          <span>{engine.data?.canEnable ? 'Puedes activarlo o pausarlo' : 'Prueba local: sin cambios externos'}</span></div>
-        <div className="card"><small>Última revisión</small><strong>{stamp(engine.data?.lastRunAt)}</strong><span>Archivos de Soriana</span></div>
+        <div className="card"><small>Objetivos guardados</small><strong>{catalog.data?.totalProducts.toLocaleString('es-MX') ?? '—'}</strong><span>Una tienda completa cuenta como un objetivo</span></div>
+        <div className="card"><small>Control automático</small><strong>{!engine.data ? '—' : engine.data.enabled ? 'Activo' : 'En pausa'}</strong>
+          <span>Cuenta {source.name}</span></div>
+        <div className="card"><small>Última revisión</small><strong>{stamp(engine.data?.lastRunAt)}</strong><span>Archivos de {source.name}</span></div>
       </div>
-      {!engine.data?.canEnable && <div className="stock-notice">En este ambiente puedes configurar y probar las reglas. No se modificarán archivos externos.</div>}
+      {layoutVerified && engine.data?.id && !engine.data.canEnable && <div className="stock-notice">La escritura de archivos para esta cuenta está deshabilitada.{canConfigure && ' Puedes probar las reglas con un CSV.'}</div>}
       {(catalog.isError || selected.isError || engine.isError || shops.isError) && <div className="stock-error">No se pudo cargar toda la información. Actualiza la página e intenta de nuevo.</div>}
       {feedback && <div className={/guardada|activado|pausa/.test(feedback) ? 'stock-notice' : 'stock-error'} role="status">{feedback}</div>}
       <section className="card stock-panel stock-automation" aria-label="Programación del control de stock">
-        <div className="stock-section-head"><span>↻</span><div><h2>Automatización y horarios</h2>
-          <p>Una programación para todas las reglas de stock activas. Horas de Ciudad de México.</p></div></div>
-        <div className="stock-automation-status"><span>Control: <strong>{engine.data?.enabled ? 'Activo' : 'En pausa'}</strong></span>
+        <div className="stock-section-head"><span>↻</span><div><h2>Automatización de {source.name}</h2>
+          <p>Las reglas activas de esta cuenta comparten el horario de Ciudad de México.</p></div></div>
+        <div className="stock-automation-status"><span>Control: <strong>{!engine.data ? '—' : engine.data.enabled ? 'Activo' : 'En pausa'}</strong></span>
           <span>Próxima revisión: <strong>{mexicoStamp(engine.data?.nextRunAt)}</strong></span></div>
         <div className="stock-schedule-choice" role="group" aria-label="Frecuencia de revisión">
           <button type="button" className={scheduleMode === 'interval' ? 'selected' : ''}
@@ -460,19 +658,20 @@ export default function StockControlPage() {
           {canConfigure && <button type="button" className="btn btn-primary" disabled={!engine.data?.id || !scheduleChanged
             || scheduleMode === 'times' && !runTimes.length || working !== ''} onClick={saveSchedule}>
             {working === 'schedule' ? 'Guardando…' : 'Guardar horarios'}</button>}
-          {canConfigure && <button type="button" className="btn btn-secondary" disabled={!engine.data?.canEnable || working !== '' || !engine.data.id} onClick={changeEngine}>
+          {canConfigure && <button type="button" className="btn btn-secondary" disabled={!canToggleEngine || Boolean(working)} onClick={changeEngine}>
             {engine.data?.enabled ? 'Pausar control automático' : 'Activar control automático'}</button>}
         </div>
-        {!engine.data?.id && <small>Crea una regla de stock para configurar su programación.</small>}
+        {engine.isSuccess && !engine.data.id && <small>La programación estará disponible al guardar la primera regla para esta cuenta.</small>}
+        {!layoutVerified && <small>Para activar el control automático de {source.name}, completa la prueba preliminar de columnas al inicio de esta página.</small>}
       </section>
       {(creating || rule) ? <div className="stock-grid"><section className="card stock-panel">
-        <div className="stock-section-head"><span>01</span><div><h2>{creating ? 'Nueva regla' : 'Editar regla'}</h2>
+        <div className="stock-section-head"><span>01</span><div><h2>{creating ? 'Nueva regla' : canConfigure ? 'Editar regla' : 'Detalle de la regla'} · {source.name}</h2>
           <p>Elige tiendas y después decide si aplicarás las condiciones a todos sus UPC o a códigos específicos.</p></div></div>
         <div className="stock-rule-head"><div><h3>01 · Tiendas</h3><p>Busca tiendas o pega sus shop_id o app_shop_id.</p></div><strong>{appShopIds.length} tiendas</strong></div>
         <label className="stock-target-label">Buscar tienda para añadir
-          <input value={shopSearch} placeholder="Nombre, ciudad o ID" onChange={event => setShopSearch(event.target.value)} disabled={!canConfigure} /></label>
+          <input value={shopSearch} placeholder="Nombre, marca, ciudad o ID" onChange={event => setShopSearch(event.target.value)} disabled={!canConfigure} /></label>
         {shopSearch.trim() && <div className="stock-shop-results">{shopMatches.map(shop => <button type="button" key={shop.id} onClick={() => addShop(shop)}>
-          <strong>{shop.name ?? shop.brand.brandName}</strong><span>shop_id {shop.shopId} · app_shop_id {shop.appShopId}{shop.city ? ' · ' + shop.city : ''}</span></button>)}
+          <strong>{shop.name ?? shop.brand.brandName}</strong><span>{shop.name && shop.brand.brandName + ' · '}shop_id {shop.shopId} · app_shop_id {shop.appShopId}{shop.city ? ' · ' + shop.city : ''}</span></button>)}
           {!shopMatches.length && <p>No se encontró en el inventario. Revisa el ID antes de pegarlo.</p>}</div>}
         <label className="stock-target-label stock-shops-paste">Tiendas de la regla
           <textarea value={shopIdsText} rows={4} placeholder={'11\n12\n576460...'} disabled={!canConfigure}
@@ -482,10 +681,9 @@ export default function StockControlPage() {
           <strong>{shop.name || `ID ${shop.input}`}</strong><small>{shop.appShopId ? `app_shop_id ${shop.appShopId}` : 'ID sin identificar'}</small>
           {canConfigure && <button type="button" aria-label={`Quitar tienda ${shop.input}`} onClick={() => removeShop(shop.input)}>×</button>}
         </span>)}{selectedShops.length > 20 && <span>+{selectedShops.length - 20} tiendas más</span>}</div>}
-        {invalidShopIds.length > 0 && <div className="stock-error">Estos IDs no se encontraron como shop_id ni parecen app_shop_id: {invalidShopIds.slice(0, 5).map(shop => shop.input).join(', ')}.</div>}
+        {shops.isSuccess && invalidShopIds.length > 0 && <div className="stock-error" role="alert">Estos IDs son inválidos o no pertenecen a {source.name}. Revisa {invalidShopIds.slice(0, 5).map(shop => shop.input).join(', ')}.</div>}
         {ambiguousShopIds.length > 0 && <div className="stock-error">Hay IDs compartidos por más de una tienda. Revisa: {ambiguousShopIds.slice(0, 5).map(shop => shop.input).join(', ')}.</div>}
         {duplicateShops && <div className="stock-error">Dos IDs apuntan al mismo app_shop_id. Deja solo uno por tienda.</div>}
-        {unverifiedShops.length > 0 && <div className="stock-notice">{unverifiedShops.length} app_shop_id no aparecen en el inventario. Confirma que son los ID que vienen en el archivo SFTP.</div>}
         {appShopIds.length * upcs.length > 10_000 && <div className="stock-error">Reduce la selección: máximo 10,000 combinaciones de tienda y UPC.</div>}
         <div className="stock-upc-section">
           <div className="stock-rule-head"><div><h3>02 · Productos de esta regla</h3><p>Elige todos los UPC de estas tiendas o pega códigos específicos.</p></div><strong>{allUpcs ? 'Todos los UPC' : upcs.length + ' UPC'}</strong></div>
@@ -536,9 +734,7 @@ export default function StockControlPage() {
           {condition.operator === 'any' && <small>Se usa después de revisar todas las comparaciones anteriores.</small>}
         </div>)}</div>
         <p className="stock-example">Si ninguna condición coincide, el stock queda igual. {allUpcs ? 'La regla solo cubre las tiendas elegidas.' : 'Los productos fuera de la lista no cambian.'}</p>
-        {conditions.length > 0 && !validConditions && <div className="stock-error">{allUpcs && conditions.some(item => item.action === 'subtract' || item.action === 'reduce_percent')
-          ? 'Para todos los UPC usa solo Poner stock en. La resta y el porcentaje requieren UPC específicos para evitar guardar historial por producto.'
-          : ambiguousBounds
+        {conditions.length > 0 && !validConditions && <div className="stock-error">{ambiguousBounds
           ? `«${conditionTrigger(ambiguousBounds[0])}» y «${conditionTrigger(ambiguousBounds[1])}» pueden coincidir con el mismo stock. Ajusta los límites antes de guardar.`
           : 'Revisa las condiciones: no repitas una comparación; el porcentaje debe estar entre 0 y 100 y los valores no pueden ser negativos.'}</div>}
         {valid && <div className="stock-save-summary"><strong>Así quedará la regla</strong><span>{allUpcs ? `Todos los UPC de ${appShopIds.length} tienda(s)` : `${appShopIds.length} tienda(s) × ${upcs.length} UPC = ${appShopIds.length * upcs.length} pares`}</span><span>{conditionText(conditions)}</span></div>}
@@ -571,7 +767,7 @@ export default function StockControlPage() {
           <button type="button" className="btn btn-secondary" onClick={() => { setCreating(false); setSelectedId(null); setFeedback(''); }}>Cerrar</button></div>}
       </section><div className="stock-side"><StockRuleSimulator appShopIds={appShopIds} upcs={upcs}
         conditions={conditions} active={active} ready={valid} shopsByAppId={shopsByAppId} />
-        <section className="card stock-panel"><div className="stock-section-head"><span>↗</span><div><h2>Probar con un CSV</h2><p>Elige la tienda del archivo y revisa cómo quedarían sus UPC.</p></div></div>
+        {canConfigure && <section key={rule?.id ?? 'new'} className="card stock-panel"><div className="stock-section-head"><span>↗</span><div><h2>Simular esta regla</h2><p>Elige la tienda y su CSV de {source.name} para ver los valores antes y después. El archivo queda intacto. Esta simulación es independiente de la prueba de columnas.</p></div></div>
         {appShopIds.length > 1 && <label className="stock-target-label">Tienda que contiene el CSV
           <select value={chosenPreviewShopId} onChange={event => { setPreviewShopId(event.target.value); setPreview(null); }}>
             {appShopIds.map(id => <option key={id} value={id}>{shopsByAppId.get(id)?.name ?? `Tienda ${id}`} · {id}</option>)}
@@ -582,11 +778,10 @@ export default function StockControlPage() {
           <div><small>Coincidencias</small><strong>{preview.rowsTargeted.toLocaleString('es-MX')}</strong></div>
           <div><small>Stock cambiado</small><strong>{preview.rowsChanged.toLocaleString('es-MX')}</strong></div></div>
           {preview.missingTargetCount > 0 && <p>{preview.missingTargetCount} UPC no aparecen en el archivo de prueba.</p>}
-          {preview.samples.length > 0 && <div className="stock-table-wrap"><table><thead><tr><th>Tienda</th><th>UPC</th><th>Antes</th><th>Después</th></tr></thead><tbody>
-            {preview.samples.map(sample => <tr key={sample.line}><td>{sample.appShopId}</td><td>{sample.upc}</td><td>{sample.before}</td><td>{sample.after}</td></tr>)}</tbody></table></div>}
-        </div>}</section>
+          <StockChangeSamples samples={preview.samples} />
+        </div>}</section>}
         </div></div>
         : <div className="stock-idle"><div className="card stock-panel"><h2>Selecciona una regla</h2><p>Elige una regla de la lista o crea una nueva para varias tiendas y UPC.</p></div><StockRuleIllustration /></div>}
       </div></div>
-    </main></>;
+    </>;
 }

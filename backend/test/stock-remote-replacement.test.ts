@@ -55,12 +55,15 @@ function fixture(changeDuring: ChangeDuring = 'none', corruptTemporary = false, 
   };
   const rule: any = {
     id: 'rule', name: 'Soriana stock', kind: 'stock_transform', country: 'MX',
-    sftpApplicationId: 'sftp', active: true, filePattern: 'preciosdidi*', sourceScope: 'all',
+    sftpApplicationId: '33333333-3333-4333-8333-333333333333', active: true, filePattern: 'preciosdidi*', sourceScope: 'all',
     includedAppShopIds: [], excludedUpcs: [], delimiter: '|', stockColumn: 5, stockRules: [],
     stockTargets: [{ appShopId: '10', upc: '*', overrides: [{ operator: 'gt', value: 2, setTo: 0 }] }],
     maxFilesPerRun: 250, fileStateInitializedAt: new Date(), lastRemoteModifiedAt: null,
   };
   const prisma: any = {
+    sftpApplication: { findFirst: async () => ({ id: rule.sftpApplicationId, stockLayoutVerifiedAt: new Date(), name: 'Woolworth', brandLinks: [{ brandId: 'brand' }] }) },
+    brand: { findMany: async () => [{ id: 'brand', brandName: 'Del Sol' }] },
+    shop: { findMany: async () => rule.stockTargets.map(({ appShopId }: any) => ({ appShopId, shopId: appShopId })) },
     fileIntegrationExecution: {
       updateMany: async () => ({ count: 1 }),
       findUnique: async () => ({ rule }),

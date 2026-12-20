@@ -1042,6 +1042,14 @@ export interface SftpBrand extends Pick<Brand, 'id' | 'brandId' | 'brandName' | 
   storeCount: number;
 }
 
+export type StockLayout = {
+  shopColumn: number;
+  upcColumn: number;
+  stockColumn: number;
+  columnCount: number;
+  delimiter: string;
+};
+
 export interface SftpApplication {
   id: string;
   name: string;
@@ -1052,6 +1060,9 @@ export interface SftpApplication {
   brandId?: string;
   brand?: Pick<Brand, 'id' | 'brandId' | 'brandName' | 'country'>;
   purpose: SftpPurpose;
+  stockControlEnabled: boolean;
+  stockLayout: StockLayout | null;
+  stockLayoutVerifiedAt: string | null;
   brands: SftpBrand[];
   storeCount: number;
   ambiguousShopCount: number;

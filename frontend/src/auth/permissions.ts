@@ -1,5 +1,6 @@
 import type { Account } from '../types';
 
+export const stockControlReadPermissions = ['integrations.sftp_processing', 'integrations.stock_control'];
 export const sftpProcessingReadPermissions = ['integrations.sftp_processing', 'integrations.sftp_filters'];
 export const sftpProcessingConfigurePermissions = sftpProcessingReadPermissions.map(key => `${key}.configure`);
 export const sftpProcessingExecutePermissions = sftpProcessingReadPermissions.map(key => `${key}.execute`);
@@ -31,6 +32,7 @@ const homeRoutes: [string[], string, 'admin'?][] = [
   [['integrations.custom'], '/integrations/custom'],
   [taskCreationPermissions, '/tasks/new'],
   [sftpProcessingReadPermissions, '/integrations/sftp-processing', 'admin'],
+  [stockControlReadPermissions, '/integrations/stock-control', 'admin'],
   [['integrations.forced_open'], '/integrations/auto-open'],
   [['integrations.completion_rate'], '/integrations/completion-rate'],
   [['integrations.auto_turn_off'], '/integrations/auto-turn-off'],
