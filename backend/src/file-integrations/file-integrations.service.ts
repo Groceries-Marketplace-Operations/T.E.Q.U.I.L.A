@@ -1,3 +1,5 @@
+import { assertStockLayoutVerified } from './stock-layout.util';
+import { assertStockTargetsInSource, resolveStockSource } from './stock-source.util';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { ConfigService } from '@nestjs/config';
@@ -248,9 +250,14 @@ export class FileIntegrationsService {
       throw new BadRequestException('Remote SFTP writes are disabled in this environment');
     }
     const prepared = await this.prisma.$transaction(async tx => {
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(83164522)::text`;
+      const filter = { id, kind: FileIntegrationKind.stock_transform, deletedAt: null };
+      const ref = await tx.fileIntegrationRule.findFirst({
+        where: filter, select: { sftpApplicationId: true },
+      });
+      if (!ref) throw new NotFoundException('Stock rule not found');
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(83164522, hashtext(${ref.sftpApplicationId}::text))::text`;
       const rule = await tx.fileIntegrationRule.findFirst({
-        where: { id, kind: FileIntegrationKind.stock_transform, deletedAt: null },
+        where: { ...filter, sftpApplicationId: ref.sftpApplicationId },
       });
       if (!rule) throw new NotFoundException('Stock rule not found');
       if (trigger === 'scheduled' && !rule.active) return null;
@@ -261,8 +268,11 @@ export class FileIntegrationsService {
         if (trigger === 'scheduled') return null;
         throw new BadRequestException('This rule already has a pending or running execution');
       }
+      const source = await resolveStockSource(tx, rule.sftpApplicationId);
+      assertStockLayoutVerified(source);
       try {
         const targets = normalizeStockTargets(rule.stockTargets);
+        assertStockTargetsInSource(source, targets.map(target => target.appShopId));
         const rules = normalizeStockRules(rule.stockRules ?? []);
         if (!rules.length && targets.some(target => !target.overrides?.length)) {
           throw new Error('Each store and UPC needs at least one stock condition');
@@ -291,7 +301,7 @@ export class FileIntegrationsService {
     const now = new Date();
     if (rule.kind === FileIntegrationKind.stock_transform) {
       return this.prisma.$transaction(async tx => {
-        await tx.$queryRaw`SELECT pg_advisory_xact_lock(83164522)::text`;
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(83164522, hashtext(${rule.sftpApplicationId}::text))::text`;
         const pending = await tx.fileIntegrationExecution.updateMany({
           where: { ruleId: id, status: 'pending' },
           data: { cancelRequested: true, status: 'cancelled', finishedAt: now,
@@ -442,16 +452,17 @@ export class FileIntegrationsService {
       if (dto.active && this.config.get('FILE_INTEGRATIONS_REMOTE_WRITE_ENABLED', 'false') !== 'true') {
         throw new BadRequestException('Remote SFTP writes are disabled in this environment');
       }
-      if (app.name.trim().toLowerCase() !== 'soriana') throw new BadRequestException('Stock control currently supports only the Soriana SFTP account');
-      if (dto.country !== Country.MX) throw new BadRequestException('Soriana stock control requires Mexico');
+      const source = await resolveStockSource(this.prisma, app.id);
+      if (dto.country !== Country.MX) throw new BadRequestException('Stock control requires Mexico');
       if (!dto.intervalMinutes) throw new BadRequestException('Set a recurrence interval');
-      if (dto.stockColumn !== 5) throw new BadRequestException('Soriana stock must use column 6');
+      if (dto.stockColumn !== source.stockLayout.stockColumn - 1) throw new BadRequestException('Columna de stock incorrecta');
       if (!/^preciosdidi[^/\\]*$/i.test(dto.filePattern?.trim() || '')) {
-        throw new BadRequestException('Soriana stock files must match preciosdidi*');
+        throw new BadRequestException('Stock files must match preciosdidi*');
       }
       try {
         const rules = normalizeStockRules(dto.stockRules ?? []);
         const targets = normalizeStockTargets(dto.stockTargets);
+        assertStockTargetsInSource(source, targets.map(target => target.appShopId));
         if (!rules.length && targets.some(target => !target.overrides?.length)) {
           throw new Error('Cada tienda y UPC necesita al menos una condición de stock');
         }

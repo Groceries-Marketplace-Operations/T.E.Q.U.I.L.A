@@ -5,6 +5,13 @@ import { StockControlItemService } from '../src/file-integrations/stock-control-
 import { normalizeStockTargets, transformSorianaStock } from '../src/file-integrations/stock-transform.util';
 
 const rule = [{ operator: 'gt' as const, value: 2, setTo: 0 }];
+const stockDb = {
+  sftpApplication: { findFirst: async () => ({
+    id: '11111111-1111-4111-8111-111111111111', name: 'Soriana', brandLinks: [{ brandId: 'brand' }],
+  }) },
+  brand: { findMany: async () => [{ id: 'brand', brandName: 'Soriana' }] },
+  shop: { findMany: async () => [{ appShopId: '0010', shopId: '5764608172506285738' }] },
+};
 
 test('all-UPC scope changes every matching product only in selected Soriana stores', () => {
   const source = 'app_shop_id|upc|name|price|x|stock\n10|111||||3\n10|222||||2\n11|333||||9\n12|444||||8\n';
@@ -33,6 +40,7 @@ test('compiled all-UPC and specific scopes may coexist, but duplicate exact targ
 test('rule validation detects wildcard conflicts in both directions', async () => {
   const check = async (existingUpc: string, requestedUpc: string) => {
     const service = new StockControlItemService({
+      ...stockDb,
       stockControlItemRule: { findMany: async () => [{ appShopId: '10', upc: existingUpc, groupId: 'old' }] },
     } as never, {} as never);
     return service.check({ appShopIds: ['10'], upcs: [requestedUpc], conditions: rule });
@@ -106,7 +114,7 @@ test('wildcard reductions have compact history for a large store and do not reap
 });
 
 test('service validation permits all-UPC reductions while preserving overlap checks', async () => {
-  const service = new StockControlItemService({ stockControlItemRule: { findMany: async () => [] } } as never, {} as never);
+  const service = new StockControlItemService({ ...stockDb, stockControlItemRule: { findMany: async () => [] } } as never, {} as never);
   for (const action of ['subtract', 'reduce_percent'] as const) {
     const result = await service.check({ appShopIds: ['10'], upcs: ['*'], conditions: [{ operator: 'any', value: 0, action, setTo: 20 }] });
     assert.equal(result.valid, true);
@@ -137,7 +145,7 @@ test('previous all-UPC history cannot suppress a newly created specific rule', (
 });
 
 test('separate active rules generate warnings, paused rules do not, and exact duplicates block saving', async () => {
-  const service = (upc: string, active = true) => new StockControlItemService({ stockControlItemRule: {
+  const service = (upc: string, active = true) => new StockControlItemService({ ...stockDb, stockControlItemRule: {
     findMany: async () => [{ appShopId: '10', upc, groupId: 'existing-rule', active, responsible: { name: 'Operator' } }],
   } } as never, {} as never);
   const all = await service('111').check({ appShopIds: ['10'], upcs: ['*'], conditions: rule });

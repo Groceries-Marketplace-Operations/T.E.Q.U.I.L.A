@@ -1,8 +1,10 @@
+import { assertStockLayoutVerified } from './stock-layout.util';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import { Country, FileIntegrationKind, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { assertStockTargetsInSource, canonicalStockShop, resolveStockSource } from './stock-source.util';
 import { normalizeOverrides, StockOverrideRule } from './stock-transform.util';
 import { nextStockControlRun, normalizeStockRunTimes, STOCK_CONTROL_INTERVAL_MINUTES, STOCK_CONTROL_TIMEZONE } from './stock-schedule.util';
 
@@ -16,6 +18,8 @@ type ItemInput = {
 };
 
 type BulkInput = Omit<ItemInput, 'appShopId' | 'appShopIds'> & { shopIds?: string[] };
+
+type StockSource = Awaited<ReturnType<typeof resolveStockSource>>;
 
 // Query values are untrusted: Express can supply repeated keys as arrays or objects.
 // Keep this parser shared by the HTTP boundary and direct service callers.
@@ -43,25 +47,24 @@ export function parseStockListFilters(page: unknown = 1, search: unknown = '', s
 export class StockControlItemService {
   constructor(private readonly prisma: PrismaService, private readonly config: ConfigService) {}
 
-  async list(pageValue: unknown = 1, searchValue: unknown = '', statusValue: unknown = 'all') {
+  async list(pageValue: unknown = 1, searchValue: unknown = '', statusValue: unknown = 'all', sftpApplicationId?: string) {
     const { page, search, status } = parseStockListFilters(pageValue, searchValue, statusValue);
+    const source = await resolveStockSource(this.prisma, sftpApplicationId);
     const term = search.trim();
     const matchingShops = term ? await this.prisma.shop.findMany({
-      where: { deletedAt: null, brand: { deletedAt: null, country: Country.MX, OR: [
-        { brandName: { contains: 'Soriana', mode: 'insensitive' } },
-        { brandName: { contains: 'City Club', mode: 'insensitive' } },
-      ] }, OR: [
+      where: { deletedAt: null, brandId: { in: source.brands.map(brand => brand.id) }, OR: [
         { shopId: { contains: term } }, { name: { contains: term, mode: 'insensitive' } },
+        { appShopId: { contains: term } },
       ] },
       select: { appShopId: true }, take: 2000,
     }) : [];
     const where: Prisma.StockControlItemRuleWhereInput = {
-      deletedAt: null,
+      sftpApplicationId: source.id, deletedAt: null,
       ...(status === 'active' ? { active: true } : status === 'paused' ? { active: false } : {}),
       ...(term ? { OR: [
         { appShopId: { contains: term } }, { upc: { contains: term } },
         { responsible: { name: { contains: term, mode: 'insensitive' } } },
-        { appShopId: { in: matchingShops.map(shop => shop.appShopId) } },
+        { appShopId: { in: matchingShops.map(shop => canonicalStockShop(shop.appShopId)) } },
       ] } : {}),
     };
     const limit = 50;
@@ -69,11 +72,11 @@ export class StockControlItemService {
       this.prisma.stockControlItemRule.groupBy({ by: ['groupId'], where,
         _max: { updatedAt: true },
         orderBy: [{ _max: { updatedAt: 'desc' } }, { groupId: 'desc' }] }),
-      this.prisma.stockControlItemRule.count({ where: { deletedAt: null } }),
+      this.prisma.stockControlItemRule.count({ where: { sftpApplicationId: source.id, deletedAt: null } }),
     ]);
     const groupIds = matchingGroups.slice((page - 1) * limit, page * limit).map(group => group.groupId);
     const rows = groupIds.length ? await this.prisma.stockControlItemRule.findMany({
-      where: { groupId: { in: groupIds }, deletedAt: null },
+      where: { sftpApplicationId: source.id, groupId: { in: groupIds }, deletedAt: null },
       include: { responsible: { select: { id: true, name: true, email: true } },
         updatedBy: { select: { id: true, name: true } } },
     }) : [];
@@ -87,14 +90,15 @@ export class StockControlItemService {
     return { data, total: matchingGroups.length, totalProducts, page, limit };
   }
 
-  async get(id: string) {
+  async get(id: string, sftpApplicationId?: string) {
+    const source = await resolveStockSource(this.prisma, sftpApplicationId);
     const member = await this.prisma.stockControlItemRule.findFirst({
-      where: { OR: [{ groupId: id }, { id }], deletedAt: null },
+      where: { sftpApplicationId: source.id, OR: [{ groupId: id }, { id }], deletedAt: null },
       select: { groupId: true },
     });
     if (!member) throw new NotFoundException('Stock rule not found');
     const rows = await this.prisma.stockControlItemRule.findMany({
-      where: { groupId: member.groupId, deletedAt: null },
+      where: { sftpApplicationId: source.id, groupId: member.groupId, deletedAt: null },
       include: { responsible: { select: { id: true, name: true, email: true } },
         createdBy: { select: { id: true, name: true } },
         updatedBy: { select: { id: true, name: true } } },
@@ -102,15 +106,16 @@ export class StockControlItemService {
     return this.presentGroup(rows);
   }
 
-  async create(input: ItemInput, actorId: string) {
+  async create(input: ItemInput, actorId: string, sftpApplicationId?: string) {
     const { appShopIds, upcs, ...data } = this.validate(input);
-    const groupId = await this.prisma.$transaction(async tx => {
-      await this.lock(tx);
+    const { groupId, sourceId } = await this.prisma.$transaction(async tx => {
+      const source = await this.lock(tx, sftpApplicationId);
+      assertStockTargetsInSource(source, appShopIds);
       const existing = await tx.stockControlItemRule.findMany({
-        where: { appShopId: { in: appShopIds }, upc: { in: upcs } },
+        where: { sftpApplicationId: source.id, appShopId: { in: appShopIds }, upc: { in: upcs } },
       });
       const occupied = await tx.stockControlItemRule.findMany({
-        where: { appShopId: { in: appShopIds }, deletedAt: null },
+        where: { sftpApplicationId: source.id, appShopId: { in: appShopIds }, deletedAt: null },
         select: { appShopId: true, upc: true },
       });
       const requestedUpcs = new Set(upcs);
@@ -122,24 +127,24 @@ export class StockControlItemService {
       for (const appShopId of appShopIds) {
         for (const upc of upcs) {
           if (!existingPairs.has(this.pairKey(appShopId, upc))) {
-            newRows.push({ ...data, appShopId, upc, groupId: id,
+            newRows.push({ ...data, sftpApplicationId: source.id, appShopId, upc, groupId: id,
               responsibleId: actorId, createdById: actorId, updatedById: actorId });
           }
         }
       }
       if (existing.length) await tx.stockControlItemRule.updateMany({
-        where: { id: { in: existing.map(row => row.id) } },
+        where: { sftpApplicationId: source.id, id: { in: existing.map(row => row.id) } },
         data: { ...data, groupId: id, deletedAt: null,
           responsibleId: actorId, updatedById: actorId },
       });
       if (newRows.length) await tx.stockControlItemRule.createMany({ data: newRows });
-      await this.syncEngine(tx, actorId);
-      return id;
+      await this.syncEngine(tx, actorId, source);
+      return { groupId: id, sourceId: source.id };
     }, { timeout: 30_000 });
-    return this.get(groupId);
+    return this.get(groupId, sourceId);
   }
 
-  async createBulk(input: BulkInput, actorId: string) {
+  async createBulk(input: BulkInput, actorId: string, sftpApplicationId?: string) {
     if (!Array.isArray(input.shopIds) || !input.shopIds.length || input.shopIds.length > 10_000) {
       throw new BadRequestException('Pega entre 1 y 1,000 shop_id de tiendas');
     }
@@ -148,35 +153,35 @@ export class StockControlItemService {
     if (shopIds.some(id => !/^\d{1,30}$/.test(id))) {
       throw new BadRequestException('Los shop_id deben contener solo números');
     }
-    const { upcs, appShopIds: _validatedShopIds, ...data } = this.validate({ ...input, appShopId: '1' });
+    const { upcs, appShopIds: _validatedShopIds, ...data } = this.validate({
+      upcs: input.upcs, upc: input.upc, conditions: input.conditions, active: input.active, appShopId: '1',
+    });
     if (shopIds.length * upcs.length > 10_000) {
       throw new BadRequestException('El lote no puede superar 10,000 pares de tienda y UPC');
     }
     return this.prisma.$transaction(async tx => {
-      await this.lock(tx);
+      const source = await this.lock(tx, sftpApplicationId);
       const shops = await tx.shop.findMany({
         where: { shopId: { in: shopIds }, deletedAt: null,
-          brand: { deletedAt: null, country: Country.MX, OR: [
-            { brandName: { contains: 'Soriana', mode: 'insensitive' } },
-            { brandName: { contains: 'City Club', mode: 'insensitive' } },
-          ] } },
+          brandId: { in: source.brands.map(brand => brand.id) } },
         select: { shopId: true, appShopId: true },
       });
       const found = new Set(shops.map(shop => shop.shopId));
       const missing = shopIds.filter(id => !found.has(id));
       if (missing.length) {
-        throw new BadRequestException(`No se encontraron ${missing.length} shop_id de Soriana o City Club: ${missing.slice(0, 10).join(', ')}`);
+        throw new BadRequestException(`No se encontraron ${missing.length} shop_id en ${source.name}: ${missing.slice(0, 10).join(', ')}`);
       }
-      const appShopIds = shops.map(shop => shop.appShopId);
+      const appShopIds = shops.map(shop => canonicalStockShop(shop.appShopId));
+      assertStockTargetsInSource(source, appShopIds);
       if (new Set(appShopIds).size !== appShopIds.length) {
         throw new BadRequestException('Hay tiendas con el mismo app_shop_id. Revisa esos IDs antes de crear reglas.');
       }
       const existing = await tx.stockControlItemRule.findMany({
-        where: { appShopId: { in: appShopIds }, upc: { in: upcs } },
+        where: { sftpApplicationId: source.id, appShopId: { in: appShopIds }, upc: { in: upcs } },
         select: { id: true, appShopId: true, upc: true, deletedAt: true },
       });
       const occupied = await tx.stockControlItemRule.findMany({
-        where: { appShopId: { in: appShopIds }, deletedAt: null },
+        where: { sftpApplicationId: source.id, appShopId: { in: appShopIds }, deletedAt: null },
         select: { appShopId: true, upc: true },
       });
       const occupiedPairs = new Set(occupied.map(row => this.pairKey(row.appShopId, this.canonicalUpc(row.upc))));
@@ -185,20 +190,20 @@ export class StockControlItemService {
       let restored = 0;
       let skippedExisting = 0;
       const newRules: Prisma.StockControlItemRuleCreateManyInput[] = [];
-      for (const shop of shops) {
-        const prior = upcs.map(upc => byPair.get(`${shop.appShopId}\0${upc}`));
-        if (upcs.some(upc => occupiedPairs.has(this.pairKey(shop.appShopId, upc)))) { skippedExisting++; continue; }
+      for (const appShopId of appShopIds) {
+        const prior = upcs.map(upc => byPair.get(this.pairKey(appShopId, upc)));
+        if (upcs.some(upc => occupiedPairs.has(this.pairKey(appShopId, upc)))) { skippedExisting++; continue; }
         const groupId = randomUUID();
         for (let index = 0; index < upcs.length; index++) {
           const upc = upcs[index];
           const old = prior[index];
           if (old) {
-            await tx.stockControlItemRule.update({ where: { id: old.id }, data: {
-              ...data, appShopId: shop.appShopId, upc, groupId, deletedAt: null,
+            await tx.stockControlItemRule.update({ where: { id: old.id, sftpApplicationId: source.id }, data: {
+              ...data, appShopId, upc, groupId, deletedAt: null,
               responsibleId: actorId, updatedById: actorId,
             } });
           } else {
-            newRules.push({ ...data, appShopId: shop.appShopId, upc, groupId,
+            newRules.push({ ...data, sftpApplicationId: source.id, appShopId, upc, groupId,
               responsibleId: actorId, createdById: actorId, updatedById: actorId });
           }
         }
@@ -207,22 +212,25 @@ export class StockControlItemService {
       if (newRules.length) {
         await tx.stockControlItemRule.createMany({ data: newRules });
       }
-      if (created || restored) await this.syncEngine(tx, actorId);
+      if (created || restored) await this.syncEngine(tx, actorId, source);
       return { requested: shopIds.length, created, restored, skippedExisting, productsPerRule: upcs.length };
     }, { timeout: 30_000 });
   }
 
-  async update(id: string, input: ItemInput, actorId: string) {
+  async update(id: string, input: ItemInput, actorId: string, sftpApplicationId?: string) {
     const { appShopIds, upcs, ...data } = this.validate(input);
-    await this.prisma.$transaction(async tx => {
-      await this.lock(tx);
-      const current = await tx.stockControlItemRule.findMany({ where: { groupId: id, deletedAt: null } });
+    const sourceId = await this.prisma.$transaction(async tx => {
+      const source = await this.lock(tx, sftpApplicationId);
+      const current = await tx.stockControlItemRule.findMany({
+        where: { sftpApplicationId: source.id, groupId: id, deletedAt: null },
+      });
       if (!current.length) throw new NotFoundException('Stock rule not found');
+      assertStockTargetsInSource(source, appShopIds);
       const existing = await tx.stockControlItemRule.findMany({
-        where: { appShopId: { in: appShopIds }, upc: { in: upcs } },
+        where: { sftpApplicationId: source.id, appShopId: { in: appShopIds }, upc: { in: upcs } },
       });
       const occupied = await tx.stockControlItemRule.findMany({
-        where: { appShopId: { in: appShopIds }, deletedAt: null, groupId: { not: id } },
+        where: { sftpApplicationId: source.id, appShopId: { in: appShopIds }, deletedAt: null, groupId: { not: id } },
         select: { appShopId: true, upc: true },
       });
       const requestedUpcs = new Set(upcs);
@@ -230,10 +238,10 @@ export class StockControlItemService {
       if (conflicts.length) throw new BadRequestException(this.conflictMessage(conflicts));
       const desiredPairs = new Set(appShopIds.flatMap(appShopId => upcs.map(upc => this.pairKey(appShopId, upc))));
       const currentPairs = new Set(current.map(row => this.pairKey(row.appShopId, row.upc)));
-      await tx.stockControlItemRule.updateMany({ where: { groupId: id, deletedAt: null },
+      await tx.stockControlItemRule.updateMany({ where: { sftpApplicationId: source.id, groupId: id, deletedAt: null },
         data: { ...data, updatedById: actorId } });
       const removedIds = current.filter(row => !desiredPairs.has(this.pairKey(row.appShopId, row.upc))).map(row => row.id);
-      if (removedIds.length) await tx.stockControlItemRule.updateMany({ where: { id: { in: removedIds } },
+      if (removedIds.length) await tx.stockControlItemRule.updateMany({ where: { sftpApplicationId: source.id, id: { in: removedIds } },
         data: { deletedAt: new Date(), active: false, updatedById: actorId } });
       const priorByPair = new Map(existing.map(row => [this.pairKey(row.appShopId, row.upc), row]));
       const restoreIds: string[] = [];
@@ -244,29 +252,32 @@ export class StockControlItemService {
           if (currentPairs.has(key)) continue;
           const prior = priorByPair.get(key);
           if (prior) restoreIds.push(prior.id);
-          else newRows.push({ ...data, appShopId, upc, groupId: id,
+          else newRows.push({ ...data, sftpApplicationId: source.id, appShopId, upc, groupId: id,
             responsibleId: current[0].responsibleId, createdById: actorId, updatedById: actorId });
         }
       }
-      if (restoreIds.length) await tx.stockControlItemRule.updateMany({ where: { id: { in: restoreIds } },
+      if (restoreIds.length) await tx.stockControlItemRule.updateMany({ where: { sftpApplicationId: source.id, id: { in: restoreIds } },
         data: { ...data, groupId: id, deletedAt: null,
           responsibleId: current[0].responsibleId, updatedById: actorId } });
       if (newRows.length) await tx.stockControlItemRule.createMany({ data: newRows });
-      await this.syncEngine(tx, actorId);
+      await this.syncEngine(tx, actorId, source);
+      return source.id;
     }, { timeout: 30_000 });
-    return this.get(id);
+    return this.get(id, sourceId);
   }
 
-  async check(input: ItemInput, groupId?: string) {
+  async check(input: ItemInput, groupId?: string, sftpApplicationId?: string) {
     const { appShopIds, upcs, conditions } = this.validate(input);
     if (groupId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(groupId)) {
       throw new BadRequestException('ID de regla inválido');
     }
-    if (groupId && !await this.prisma.stockControlItemRule.count({ where: { groupId, deletedAt: null } })) {
+    const source = await resolveStockSource(this.prisma, sftpApplicationId);
+    if (groupId && !await this.prisma.stockControlItemRule.count({ where: { sftpApplicationId: source.id, groupId, deletedAt: null } })) {
       throw new NotFoundException('Stock rule not found');
     }
+    assertStockTargetsInSource(source, appShopIds);
     const occupied = await this.prisma.stockControlItemRule.findMany({
-      where: { appShopId: { in: appShopIds }, deletedAt: null,
+      where: { sftpApplicationId: source.id, appShopId: { in: appShopIds }, deletedAt: null,
         ...(groupId ? { groupId: { not: groupId } } : {}) },
       select: { appShopId: true, upc: true, groupId: true, active: true, responsible: { select: { name: true } } },
     });
@@ -288,21 +299,22 @@ export class StockControlItemService {
       warningCount: warnings.length, warnings: warnings.slice(0, 20) };
   }
 
-  async remove(id: string, actorId: string) {
+  async remove(id: string, actorId: string, sftpApplicationId?: string) {
     return this.prisma.$transaction(async tx => {
-      await this.lock(tx);
-      const current = await tx.stockControlItemRule.findFirst({ where: { groupId: id, deletedAt: null } });
+      const source = await this.lock(tx, sftpApplicationId);
+      const current = await tx.stockControlItemRule.findFirst({ where: { sftpApplicationId: source.id, groupId: id, deletedAt: null } });
       if (!current) throw new NotFoundException('Stock rule not found');
-      await tx.stockControlItemRule.updateMany({ where: { groupId: id, deletedAt: null },
+      await tx.stockControlItemRule.updateMany({ where: { sftpApplicationId: source.id, groupId: id, deletedAt: null },
         data: { deletedAt: new Date(), active: false, updatedById: actorId } });
-      await this.syncEngine(tx, actorId);
+      await this.syncEngine(tx, actorId, source);
       return { deleted: true };
     });
   }
 
-  async engine() {
+  async engine(sftpApplicationId?: string) {
+    const source = await resolveStockSource(this.prisma, sftpApplicationId);
     const rule = await this.prisma.fileIntegrationRule.findFirst({
-      where: { kind: FileIntegrationKind.stock_transform, deletedAt: null },
+      where: { sftpApplicationId: source.id, kind: FileIntegrationKind.stock_transform, deletedAt: null },
       select: { id: true, active: true, lastRunAt: true, nextRunAt: true, intervalMinutes: true,
         stockRunTimes: true, timezone: true,
         sftpApplication: { select: { active: true } } },
@@ -311,10 +323,10 @@ export class StockControlItemService {
     return { id: rule?.id ?? null, enabled: Boolean(rule?.active), lastRunAt: rule?.lastRunAt ?? null,
       nextRunAt: rule?.nextRunAt ?? null, intervalMinutes: rule?.intervalMinutes ?? STOCK_CONTROL_INTERVAL_MINUTES,
       runTimes: rule?.stockRunTimes ?? [], timezone: rule?.timezone ?? STOCK_CONTROL_TIMEZONE,
-      canEnable: Boolean(rule?.sftpApplication.active && this.config.get('FILE_INTEGRATIONS_REMOTE_WRITE_ENABLED', 'false') === 'true') };
+      canEnable: Boolean(source.stockLayoutVerifiedAt && rule?.sftpApplication.active && this.config.get('FILE_INTEGRATIONS_REMOTE_WRITE_ENABLED', 'false') === 'true') };
   }
 
-  async configureEngine(input: { enabled?: boolean; runTimes?: string[] }, actorId: string) {
+  async configureEngine(input: { enabled?: boolean; runTimes?: string[] }, actorId: string, sftpApplicationId?: string) {
     if (input.enabled !== undefined && typeof input.enabled !== 'boolean') {
       throw new BadRequestException('Indica si deseas activar o pausar el control de stock');
     }
@@ -322,9 +334,9 @@ export class StockControlItemService {
       throw new BadRequestException('Indica el estado o los horarios del control de stock');
     }
     return this.prisma.$transaction(async tx => {
-      await this.lock(tx);
+      const source = await this.lock(tx, sftpApplicationId);
       const engine = await tx.fileIntegrationRule.findFirst({
-        where: { kind: FileIntegrationKind.stock_transform, deletedAt: null },
+        where: { sftpApplicationId: source.id, kind: FileIntegrationKind.stock_transform, deletedAt: null },
         include: { sftpApplication: { select: { active: true } } },
         orderBy: { createdAt: 'asc' },
       });
@@ -334,16 +346,22 @@ export class StockControlItemService {
       catch (error) { throw new BadRequestException(error instanceof Error ? error.message : 'Horarios inválidos'); }
       const enabled = input.enabled ?? engine.active;
       if (enabled) {
+        assertStockLayoutVerified(source);
         if (!engine.sftpApplication.active || this.config.get('FILE_INTEGRATIONS_REMOTE_WRITE_ENABLED', 'false') !== 'true') {
           throw new BadRequestException('La ejecución remota no está habilitada en este ambiente');
         }
-        if (!await tx.stockControlItemRule.count({ where: { active: true, deletedAt: null } })) {
+        const activeShops = await tx.stockControlItemRule.findMany({
+          where: { sftpApplicationId: source.id, active: true, deletedAt: null },
+          select: { appShopId: true }, distinct: ['appShopId'],
+        });
+        if (!activeShops.length) {
           throw new BadRequestException('Activa primero una regla de producto');
         }
+        assertStockTargetsInSource(source, activeShops.map(shop => shop.appShopId));
       }
       const nextRunAt = enabled
         ? nextStockControlRun(runTimes, STOCK_CONTROL_TIMEZONE, engine.intervalMinutes, new Date()) : null;
-      await tx.fileIntegrationRule.update({ where: { id: engine.id }, data: {
+      await tx.fileIntegrationRule.update({ where: { id: engine.id, sftpApplicationId: source.id }, data: {
         active: enabled, stockRunTimes: runTimes, timezone: STOCK_CONTROL_TIMEZONE, nextRunAt,
         lastConfigChangedAt: new Date(), lastConfigChangedById: actorId,
       } });
@@ -359,7 +377,7 @@ export class StockControlItemService {
       || rawUpcs.length < 1 || rawUpcs.length > 500) {
       throw new BadRequestException('Indica entre 1 y 1,000 tiendas y entre 1 y 500 UPC');
     }
-    const appShopIds = rawShopIds.map(value => typeof value === 'string' ? value.trim().replace(/^0+(?=\d)/, '') : '');
+    const appShopIds = rawShopIds.map(value => typeof value === 'string' ? canonicalStockShop(value) : '');
     if (appShopIds.some(value => !/^\d{1,30}$/.test(value)) || new Set(appShopIds).size !== appShopIds.length) {
       throw new BadRequestException('Los app_shop_id deben ser numéricos y no repetirse');
     }
@@ -412,32 +430,41 @@ export class StockControlItemService {
     return `${rows.length} combinación(es) tienda–UPC ya pertenecen a otra regla: ${examples}. Edítala o retira esos pares antes de guardar.`;
   }
 
-  private async lock(tx: Prisma.TransactionClient) {
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(83164522)::text`;
+  private async lock(tx: Prisma.TransactionClient, sftpApplicationId?: string) {
+    // Stock jobs and account edits use this same per-account lock. Resolve scope
+    // after acquiring it so a concurrent brand unlink cannot leave stale targets.
+    const id = sftpApplicationId === undefined
+      ? (await resolveStockSource(tx)).id
+      : sftpApplicationId;
+    if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+      throw new BadRequestException('Cuenta SFTP inválida');
+    }
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(83164522, hashtext(${id.toLowerCase()}::text))::text`;
+    const source = await resolveStockSource(tx, id);
     const active = await tx.fileIntegrationExecution.count({
-      where: { rule: { kind: FileIntegrationKind.stock_transform, deletedAt: null },
+      where: { rule: { sftpApplicationId: source.id, kind: FileIntegrationKind.stock_transform, deletedAt: null },
         status: { in: ['pending', 'running'] } },
     });
     if (active) throw new BadRequestException('Espera a que termine o detén la ejecución de stock antes de cambiar sus reglas u horarios');
+    return source;
   }
 
-  private async syncEngine(tx: Prisma.TransactionClient, actorId: string) {
-    const items = await tx.stockControlItemRule.findMany({ where: { active: true, deletedAt: null },
+  private async syncEngine(tx: Prisma.TransactionClient, actorId: string, source: StockSource) {
+    const items = await tx.stockControlItemRule.findMany({
+      where: { sftpApplicationId: source.id, active: true, deletedAt: null },
+      select: { appShopId: true, upc: true, conditions: true },
       orderBy: [{ appShopId: 'asc' }, { upc: 'asc' }] });
     if (items.length > 10_000) throw new BadRequestException('Se admiten hasta 10,000 reglas activas de producto');
+    assertStockTargetsInSource(source, items.map(item => item.appShopId));
     const targetKeys = items.map(item => this.pairKey(item.appShopId, this.canonicalUpc(item.upc)));
     if (new Set(targetKeys).size !== targetKeys.length) {
       throw new BadRequestException('Hay reglas existentes con el mismo par tienda–UPC tras normalizar el código. Revísalas antes de activar nuevos cambios.');
     }
-    const app = await tx.sftpApplication.findFirst({
-      where: { deletedAt: null, name: { equals: 'Soriana', mode: 'insensitive' } },
-      select: { id: true, active: true },
-    });
-    if (!app) throw new BadRequestException('No se encontró la cuenta Soriana');
     const targets = items.map(item => ({ appShopId: item.appShopId, upc: item.upc,
       overrides: item.conditions as unknown as StockOverrideRule[] })) as unknown as Prisma.InputJsonValue;
     const engine = await tx.fileIntegrationRule.findFirst({
-      where: { kind: FileIntegrationKind.stock_transform, deletedAt: null },
+      where: { sftpApplicationId: source.id, kind: FileIntegrationKind.stock_transform, deletedAt: null },
+      select: { id: true, active: true, nextRunAt: true },
       orderBy: { createdAt: 'asc' },
     });
     if (engine) {
@@ -447,20 +474,20 @@ export class StockControlItemService {
         data: { status: 'pending', attempts: 0, lastError: null, processingAt: null,
           processedAt: null, stockFingerprint: null },
       });
-      await tx.fileIntegrationRule.update({ where: { id: engine.id }, data: {
+      await tx.fileIntegrationRule.update({ where: { id: engine.id, sftpApplicationId: source.id }, data: {
         stockRules: [], stockTargets: targets,
-        active: engine.active && items.length > 0 && app.active,
-        nextRunAt: engine.active && items.length > 0 && app.active ? engine.nextRunAt : null,
+        active: engine.active && items.length > 0,
+        nextRunAt: engine.active && items.length > 0 ? engine.nextRunAt : null,
         lastConfigChangedAt: new Date(), lastConfigChangedById: actorId,
       } });
       return;
     }
     await tx.fileIntegrationRule.create({ data: {
-      name: 'Soriana · control de stock', kind: FileIntegrationKind.stock_transform,
-      country: Country.MX, sftpApplicationId: app.id, active: false,
+      name: `${source.name} · control de stock`, kind: FileIntegrationKind.stock_transform,
+      country: Country.MX, sftpApplicationId: source.id, active: false,
       intervalMinutes: STOCK_CONTROL_INTERVAL_MINUTES, stockRunTimes: [], timezone: STOCK_CONTROL_TIMEZONE,
-      filePattern: 'preciosdidi*', sourceScope: 'all', delimiter: '|',
-      stockColumn: 5, stockRules: [], stockTargets: targets, maxFilesPerRun: 250,
+      filePattern: source.filePattern, sourceScope: 'all', delimiter: source.stockLayout.delimiter,
+      stockColumn: source.stockLayout.stockColumn - 1, stockRules: [], stockTargets: targets, maxFilesPerRun: 250,
       createdById: actorId, responsibleId: actorId,
       lastConfigChangedById: actorId, lastConfigChangedAt: new Date(),
     } });

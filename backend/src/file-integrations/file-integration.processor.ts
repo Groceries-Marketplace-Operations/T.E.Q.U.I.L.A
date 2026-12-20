@@ -1,3 +1,5 @@
+import { assertStockLayoutVerified } from './stock-layout.util';
+import { assertStockTargetsInSource, resolveStockSource } from './stock-source.util';
 import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -130,6 +132,11 @@ export class FileIntegrationProcessor extends WorkerHost {
       const stockTargetShopIds = rule.kind === FileIntegrationKind.stock_transform
         ? new Set(normalizeStockTargets(rule.stockTargets).map(target => target.appShopId))
         : null;
+      const stockSource = stockTargetShopIds ? await resolveStockSource(this.prisma, rule.sftpApplicationId) : null;
+      if (stockSource && stockTargetShopIds) {
+        assertStockLayoutVerified(stockSource);
+        assertStockTargetsInSource(stockSource, stockTargetShopIds);
+      }
       await this.sftp.withClientPool(rule.sftpApplicationId,
         rule.kind === FileIntegrationKind.stock_transform ? stockWorkers : 1,
         async (clients, rootPath) => {
@@ -293,8 +300,14 @@ export class FileIntegrationProcessor extends WorkerHost {
                 where: { ruleId_fileName: { ruleId: rule.id, fileName: file.name } },
                 select: { stockFingerprint: true, stockOutputValues: true },
               });
+              const expectedShopId = sorianaShopIdFromFileName(file.name);
+              if (!stockSource || !expectedShopId || !stockTargetShopIds?.has(expectedShopId)) {
+                throw new Error('No se pudo verificar la tienda del archivo de stock');
+              }
+              if (!Buffer.from(originalText, 'utf8').equals(buffer)) throw new Error('El archivo de stock debe ser UTF-8');
+              const layout = stockSource.stockLayout;
               const transformed = transformSorianaStock(originalText, rule.stockRules, rule.stockTargets,
-                rule.stockColumn ?? 5, prior?.stockOutputValues);
+                layout.stockColumn - 1, prior?.stockOutputValues, undefined, layout, expectedShopId);
               base.rowsRead = transformed.rowsRead;
               base.rowsKept = transformed.rowsRead;
               base.rowsAlreadyAdjusted = transformed.rowsAlreadyAdjusted;

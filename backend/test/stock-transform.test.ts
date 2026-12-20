@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { normalizeOverrides, transformSorianaStock } from '../src/file-integrations/stock-transform.util';
+import { DEFAULT_STOCK_LAYOUT } from '../src/file-integrations/stock-layout.util';
 
 const rules = [{ above: 2, setTo: 0 }, { above: 8, setTo: 6 }];
 const targets = [
@@ -193,4 +194,99 @@ test('legacy and wildcard fixed thresholds also preserve non-idempotent outputs'
   const second = transformSorianaStock(incoming, legacy, targets, 5, first.outputSnapshot);
   assert.equal(second.output, incoming);
   assert.equal(second.rowsAlreadyAdjusted, 1);
+});
+
+const customLayout = { shopColumn: 4, upcColumn: 3, stockColumn: 1, columnCount: 5, delimiter: ';' };
+const reduceTwo = [{ appShopId: '11', upc: '*', overrides: [
+  { operator: 'any', value: 0, action: 'subtract', setTo: 2 },
+] }];
+
+test('column preview reads original data and only edits stock, preserving BOM, quoting, price and line endings', () => {
+  const source = '\uFEFFExistencias;Precio;Código de barras;Tienda;Descripción\r\n'
+    + '" 9 ";130.00;000034;0011;Café\r\n'
+    + ' 10 ;20.01;000035;011;Azúcar\n'
+    + '1;20.00;000036;11;Sal';
+  const result = transformSorianaStock(source, [], reduceTwo, 5, null,
+    new Set(['11\0' + '000036']), customLayout, '00011');
+  assert.equal(result.output, source.replace('" 9 "', '" 7 "').replace(' 10 ;', ' 8 ;'));
+  assert.equal(result.hasHeader, true);
+  assert.equal(result.rowsChanged, 2);
+  assert.equal(result.rowsExcluded, 1);
+  assert.deepEqual(result.layoutSamples, [
+    { appShopId: '0011', upc: '000034', stock: '9' },
+    { appShopId: '011', upc: '000035', stock: '10' },
+    { appShopId: '11', upc: '000036', stock: '1' },
+  ]);
+  assert.deepEqual(result.layoutShopIds, ['11']);
+  assert.deepEqual(result.samples[0], { line: 2, appShopId: '0011', upc: '000034', before: '9', after: '7' });
+});
+
+test('headerless custom files keep long string identifiers and return at most five preview rows', () => {
+  const layout = { shopColumn: 3, upcColumn: 2, stockColumn: 1, columnCount: 3, delimiter: '\t' };
+  const id = '5764608172506285739';
+  const source = '\uFEFF10\t000123\t00' + id + '\n' + '10\t000124\t' + id + '\n'
+    + '10\t000123\t011\n'.repeat(4) + '10\t000123\t12\n';
+  const result = transformSorianaStock(source, rules, [{ appShopId: id, upc: '000123' }], 0, null, undefined, layout);
+  assert.equal(result.hasHeader, false);
+  assert.equal(result.output, source.replace('\uFEFF10', '\uFEFF6'));
+  assert.equal(result.rowsChanged, 1);
+  assert.equal(result.layoutSamples.length, 5);
+  assert.deepEqual(result.layoutShopIds, [id, '11', '12']);
+  assert.equal(result.layoutSamples[0].appShopId, '00' + id);
+});
+
+test('format changes preserve legacy fingerprints and histories, including reordered repeated UPCs', () => {
+  const first = transformSorianaStock('11|000123||||9\n11|000123||||12\n', [], reduceTwo);
+  const source = '7;10.00;000123;011;A\n10;12.00;000123;011;B\n';
+  const second = transformSorianaStock(source, [], reduceTwo, 0, first.outputSnapshot, undefined, customLayout, '11');
+  assert.equal(second.inputFingerprint, first.outputFingerprint);
+  assert.equal(second.rowsAlreadyAdjusted, 2);
+  assert.equal(second.output, source);
+  const reordered = source.split('\n').reverse().join('\n');
+  const third = transformSorianaStock(reordered, [], reduceTwo, 0, second.outputSnapshot, undefined, customLayout, '011');
+  assert.equal(third.rowsAlreadyAdjusted, 2);
+  assert.equal(third.output, reordered);
+  const fresh = source.replace('7;', '9;');
+  const restocked = transformSorianaStock(fresh, [], reduceTwo, 0, third.outputSnapshot, undefined, customLayout, '11');
+  assert.equal(restocked.output, source);
+  assert.equal(restocked.rowsChanged, 1);
+  assert.equal(restocked.rowsAlreadyAdjusted, 1);
+});
+
+test('a malformed row outside the target scope or a shop differing from the file name blocks the entire output', () => {
+  const parse = (suffix: string, expected?: string) => transformSorianaStock(
+    '8;9.00;000123;11;A\n' + suffix, [], reduceTwo, 5, null, undefined, customLayout, expected);
+  assert.throws(() => parse('3;9.00;000124;12;B', '0011'), /fila 2 .*tienda 12 .*tienda 0011/);
+  assert.throws(() => parse('3;9.00;000124;12;B', 'ABC'), /nombre del archivo/);
+  assert.throws(() => parse('3;9.00;000124;12'), /fila 2 .*4 columnas .*5/);
+  assert.throws(() => parse('unknown;9.00;000124;12;B'), /stock de la fila 2, columna 1/);
+  assert.throws(() => parse('-1;9.00;000124;12;B'), /stock/);
+  assert.throws(() => parse('3;9.00;;12;B'), /Falta/);
+  assert.throws(() => parse('3;9.00;000124;not-a-shop;B'), /ID de tienda/);
+  assert.throws(() => parse('3;"9;000124";12;B'), /comillas/);
+  assert.throws(() => parse('3;9.00;000124;12;\uFFFD'), /UTF-8/);
+  assert.throws(() => parse('3;9.00;000124;12;\0'), /UTF-8/);
+});
+
+test('wrong header mapping, overlapping columns, invalid positions and delimiters are refused', () => {
+  const source = 'app_shop_id,upc,price,stock\n11,000123,30,9\n';
+  const layout = { ...DEFAULT_STOCK_LAYOUT, delimiter: ',', columnCount: 4, stockColumn: 4 };
+  const parse = (value: typeof layout) => transformSorianaStock(source, [], reduceTwo, 3, null, undefined, value);
+  assert.equal(parse(layout).output, source.replace(',30,9', ',30,7'));
+  assert.throws(() => parse({ ...layout, stockColumn: 3 }), /encabezado/);
+  assert.throws(() => parse({ ...layout, stockColumn: 2 }), /distintas/);
+  assert.throws(() => parse({ ...layout, shopColumn: 0 }), /columna/);
+  assert.throws(() => parse({ ...layout, upcColumn: 5 }), /columna/);
+  assert.throws(() => parse({ ...layout, delimiter: '||' }), /Separador/);
+  assert.throws(() => parse({ ...layout, columnCount: 101 }), /100/);
+  assert.throws(() => parse({ ...layout, delimiter: '|' }), /esperaban 4/);
+  assert.throws(() => transformSorianaStock(source, [], reduceTwo, 3), /sixth/);
+});
+
+test('strict standard previews validate every row while the old Soriana call preserves untargeted stock', () => {
+  const source = 'app_shop_id|upc|a|b|c|stock\n11|001||||5\n12|002||||N/A\n';
+  assert.equal(transformSorianaStock(source, [], reduceTwo).output, source.replace('||||5', '||||3'));
+  assert.throws(() => transformSorianaStock(source, [], reduceTwo, 5, null, undefined, DEFAULT_STOCK_LAYOUT), /stock de la fila 3/);
+  assert.throws(() => transformSorianaStock(source.replace('|stock', '|price'), [], reduceTwo), /ending in stock/);
+  assert.throws(() => transformSorianaStock(source.split('\n')[0], [], reduceTwo, 5, null, undefined, DEFAULT_STOCK_LAYOUT), /al menos un producto/);
 });

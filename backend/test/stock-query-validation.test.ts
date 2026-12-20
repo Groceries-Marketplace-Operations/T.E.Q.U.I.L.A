@@ -81,11 +81,11 @@ test('execution pagination also rejects HTTP arrays and objects without coercion
 
 test('valid stock filters keep existing defaults, text and status while parsing scalar pages', async () => {
   const { controller, calls } = controllerFixture();
-  await controller.stockItemsList(admin, '2', '  Soriana  ', 'active');
+  await controller.stockItemsList(admin, '2', '  Soriana  ', 'active', 'selected-account');
   await controller.stockRules(admin, undefined, undefined, undefined);
   await controller.executions('rule-id', '3', admin);
   assert.deepEqual(calls, [
-    { method: 'items', args: [2, '  Soriana  ', 'active'] },
+    { method: 'items', args: [2, '  Soriana  ', 'active', 'selected-account'] },
     { method: 'catalog', args: [1, '', 'all'] },
     { method: 'executions', args: ['rule-id', 3] },
   ]);
