@@ -1,3 +1,4 @@
+import { dispatchWithTestApproval } from './helpers/hours-approval';
 import { strict as assert } from 'node:assert';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -94,7 +95,7 @@ test('preview rejects past execution and dates before the requested day, and bin
   assert.equal(preview.timeZone,timeZone);
   assert.ok(preview.simulation && !preview.live && preview.confirmation);
   for (const changed of [{},{...options,timeZone:'America/Bogota'},{...options,scheduleAt:iso(3)}]) {
-    await assert.rejects(service.confirm('pilot',user,upload,preview.confirmation,changed),/expired/);
+    await assert.rejects(dispatchWithTestApproval(service,'pilot',user,upload,preview.confirmation,changed),/expired/);
   }
   assert.deepEqual(created,[]);
 });
@@ -134,7 +135,7 @@ test('scheduled simulations preserve both jobs, run only when due, and never rea
     const upload = await file();
     const options = {scheduleAt:iso(2),timeZone};
     const {confirmation} = await service.preview('pilot',user,upload,options);
-    const saved = await service.confirm('pilot',user,upload,confirmation!,options);
+    const saved = await dispatchWithTestApproval(service,'pilot',user,upload,confirmation!,options);
     assert.ok(saved.simulation && saved.tasks.every(t=>t.scheduled && !t.activationFailed));
     assert.deepEqual(saved.tasks.map(t=>t.weekly),[true,false]);
     assert.deepEqual(started,[]);
@@ -162,7 +163,7 @@ test('scheduled simulations preserve both jobs, run only when due, and never rea
     Date.now = now;
     const weekly = await file(false);
     const immediate = await service.preview('pilot',user,weekly);
-    await service.confirm('pilot',user,weekly,immediate.confirmation!);
+    await dispatchWithTestApproval(service,'pilot',user,weekly,immediate.confirmation!);
     assert.deepEqual(started,[created[2].id]);
   } finally {
     Date.now = now;
@@ -182,7 +183,7 @@ test('live weekly pilot uses the standard scheduled task path without starting o
     const upload = await file(false);
     const preview = await service.preview('pilot',user,upload,options);
     assert.ok(preview.live && !preview.simulation && preview.confirmation);
-    const saved = await service.confirm('pilot',user,upload,preview.confirmation,options);
+    const saved = await dispatchWithTestApproval(service,'pilot',user,upload,preview.confirmation,options);
     assert.equal(saved.tasks.length,1);
     assert.ok(saved.tasks[0].scheduled);
     assert.deepEqual(started,[]);

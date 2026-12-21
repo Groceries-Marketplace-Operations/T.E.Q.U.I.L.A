@@ -15,7 +15,7 @@ export function HoursTiming({now,value,onChange,disabled,scheduleAt,pending,erro
   return <fieldset className="hp-timing" disabled={disabled}>
     <legend>{t('When should Tequila apply these hours?')}</legend>
     <div className="hp-when">
-      <label><input type="radio" name="hours-when" checked={!value.later} onChange={()=>change({later:false})}/> {t('On confirmation')}</label>
+      <label><input type="radio" name="hours-when" checked={!value.later} onChange={()=>change({later:false})}/> {t('After approval')}</label>
       <label><input type="radio" name="hours-when" checked={value.later} onChange={()=>change({later:true})}/> {t('Schedule for later')}</label>
     </div>
     {value.later&&<>

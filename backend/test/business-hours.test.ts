@@ -1,3 +1,4 @@
+import { dispatchWithTestApproval } from './helpers/hours-approval';
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import * as ExcelJS from 'exceljs';
@@ -142,13 +143,13 @@ test('the pilot has an independent task type and rechecks permissions and switch
     assert.equal(JSON.stringify(preview).includes('appShopId'),false);
     weeklyLive=true;
     const token=(await service.preview('pilot',user,file)).confirmation!;
-    deny=true;await assert.rejects(service.confirm('pilot',user,file,token),/No pilot access/);
+    deny=true;await assert.rejects(dispatchWithTestApproval(service,'pilot',user,file,token),/No pilot access/);
     deny=false;
-    await assert.rejects(service.confirm('regular',user,file,token),/does not support/);
+    await assert.rejects(dispatchWithTestApproval(service,'regular',user,file,token),/does not support/);
     assert.equal(jobs.length,0);
     const invalid=await service.preview('pilot',user,{...file,buffer:await book([...sample,sample[0]])});
     assert.ok(invalid.errors>0);assert.equal(invalid.confirmation,null);
-    const response=await service.confirm('pilot',user,file,token);
+    const response=await dispatchWithTestApproval(service,'pilot',user,file,token);
     assert.equal(new Set(response.tasks.map(t=>t.id)).size,2);
     assert.deepEqual(jobs,['pilot','pilot']);
     assert.deepEqual(response.tasks.map(t=>t.weekly),[true,false]);
@@ -190,5 +191,5 @@ test('absent Shop IDs are skipped without masking access, data or format errors 
   assert.deepEqual(invalid.issues.map(i=>i.cell).sort(),['D10','D11','H12']);
   assert.deepEqual(invalid.skippedShops,[{cell:'D8',shopId:unknown}]);
   appeared=true;
-  await assert.rejects(service.confirm('pilot',user,mixed,preview.confirmation),/expired/);
+  await assert.rejects(dispatchWithTestApproval(service,'pilot',user,mixed,preview.confirmation),/expired/);
 });

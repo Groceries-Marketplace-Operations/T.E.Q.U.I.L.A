@@ -34,7 +34,7 @@ const blank = (v:unknown) => v == null || (typeof v === 'string' && !v.trim());
 const dayNumber = (iso:string) => Date.parse(iso) / DAY;
 const isoDate = (day:number) => new Date(day * DAY).toISOString().slice(0,10);
 const days = (p:DateRange) => dayNumber(p.end) - dayNumber(p.start) + 1;
-export const todayInMexico = () => new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Mexico_City'}).format(new Date());
+export const todayInMexico = (date=new Date()) => new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Mexico_City'}).format(date);
 
 export function text(cell:ExcelJS.Cell) {
   const v = cell.value;

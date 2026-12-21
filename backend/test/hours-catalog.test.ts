@@ -66,7 +66,7 @@ test('every authorized role sees the same integrated brands regardless of OP', a
   const validation = { assertTaskTypeAccess: async () => ({
     active: true, stepDefinitions: [{ executionType: 'automatic', handler: { name: BUSINESS_HOURS_HANDLER } }],
   }) };
-  const controller = new SpecialHoursController({} as never, {} as never, validation as never, service);
+  const controller = new SpecialHoursController({} as never, {} as never, validation as never, service, {} as never);
   for (const role of ['user', 'bpo', 'director', 'admin', 'super_admin'] as const) {
     const rows = await controller.brands('pilot', { ...user, roles: [role] });
     assert.deepEqual(rows, [{ ...brand, count: 2 }]);
@@ -140,7 +140,7 @@ test('catalog and template routes check task access and exclude both classic tas
     if (type === 'restricted') throw new Error('Access denied');
     return { active: true, stepDefinitions: [{ executionType: 'automatic', handler: { name: type } }] };
   } };
-  const controller = new SpecialHoursController({} as never, {} as never, validation as never, {} as never);
+  const controller = new SpecialHoursController({} as never, {} as never, validation as never, {} as never, {} as never);
   for (const type of ['restricted', 'schedule_update_permanent', 'schedule_update_dates']) {
     const denied = type === 'restricted' ? /Access denied/ : /Select a business hours task/;
     await assert.rejects(controller.brands(type, user), denied);

@@ -64,6 +64,7 @@ export const zhCNCore: Record<string, string> = {
   'nav.catalog': '目录',
   'nav.brands': '品牌',
   'nav.sftpProcessing': 'SFTP 处理',
+  'nav.hoursRequests': '营业时间申请',
   'nav.tasks': '任务',
   'nav.taskTypes': '任务类型',
   'nav.bpo': '运营支持',

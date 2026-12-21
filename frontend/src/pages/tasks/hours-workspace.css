@@ -64,3 +64,7 @@
   .hp-modes svg {grid-row:span 2;align-self:center;}
   .hp-clock {grid-template-columns:minmax(0,1fr);}
 }
+
+.hp-approval a { margin-inline-start: 8px; color: var(--orange-dark); font-weight: 600; }
+.hp-review-deadline { flex: 1 0 100%; }
+.hours-panel .hp-review-deadline p { margin-top: 3px; font-size: .82rem; }

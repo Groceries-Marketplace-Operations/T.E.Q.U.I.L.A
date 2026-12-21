@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
-import { NavLink } from 'react-router-dom';
+import { NavLink, useMatch } from 'react-router-dom';
+import { useHoursApprovalAccess } from '../../pages/tasks/useHoursApprovalAccess';
 import { useAuth } from '../../auth/AuthContext';
 import { useT } from '../../i18n';
 import { canStartTask, hasAnyPermission, hasPermission, sftpProcessingReadPermissions, stockControlReadPermissions } from '../../auth/permissions';
@@ -99,6 +100,9 @@ export default function Sidebar() {
   ];
   const configPermissions = ['config.handlers', 'config.webhooks', 'config.invitations', 'config.users'];
   const canCreate = canStartTask(account);
+  const isHoursInbox = !!useMatch('/tasks/hours-approvals');
+  const { data: hoursAccess } = useHoursApprovalAccess(true);
+  const showHoursRequests = Boolean(isSA || hoursAccess?.canSubmit || hoursAccess?.canViewAll || hoursAccess?.canReview);
   const showAdmin = isSA || canManageSftp || hasAnyPermission(account, [
     'applications.manage', 'applications.update', 'bpo.team', 'sections.manage',
     'settings.manage', 'system.manage', ...configPermissions,
@@ -115,7 +119,7 @@ export default function Sidebar() {
       item.setAttribute('aria-label', label);
     });
     element.querySelectorAll('svg').forEach(icon => icon.setAttribute('aria-hidden', 'true'));
-  }, [sidebar.desktopCollapsed, sidebar.isMobile, t]);
+  }, [sidebar.desktopCollapsed, sidebar.isMobile, showHoursRequests, t]);
 
   const closeAfterMobileNavigation = (event: React.MouseEvent<HTMLElement>) => {
     if (event.target instanceof Element && event.target.closest('a')) sidebar.closeMobileSidebar();
@@ -168,10 +172,20 @@ export default function Sidebar() {
         </NavLink>}
         </div>}
 
-        {(can('tasks.view') || can('task_types.manage')) && <div className="sidebar-section">
+        {(can('tasks.view') || can('task_types.manage') || showHoursRequests) && <div className="sidebar-section">
         <div className="sidebar-section-label">{t('nav.tasks')}</div>
-        {can('tasks.view') && <NavLink to="/tasks" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
+        {can('tasks.view') && <NavLink to="/tasks" end={isHoursInbox} className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
           <IconClipboard /> {t('nav.tasks')}
+        </NavLink>}
+        {showHoursRequests && <NavLink to="/tasks/hours-approvals" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18M9 15l2 2 4-4"/>
+          </svg>
+          {t('nav.hoursRequests')}
+          {hoursAccess?.canViewAll && hoursAccess.pendingCount > 0 &&
+            <span className="hours-requests-count" aria-label={t('status.pending') + ' ' + hoursAccess.pendingCount}>
+              {hoursAccess.pendingCount.toLocaleString()}
+            </span>}
         </NavLink>}
         {can('task_types.manage') && (
           <NavLink to="/task-types" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>

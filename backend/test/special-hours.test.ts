@@ -1,3 +1,4 @@
+import { dispatchWithTestApproval } from './helpers/hours-approval';
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import type { Prisma } from '@prisma/client';
@@ -217,7 +218,7 @@ for (const weekly of [false,true]) test((weekly?'Permanent':'Special')+' hours, 
       return response({});
     };
     assert.equal((await service.preview('type',user,file)).confirmation,null);
-    await assert.rejects(service.confirm('type',user,file,'fake'),/Preview only/);
+    await assert.rejects(dispatchWithTestApproval(service,'type',user,file,'fake'),/Preview only/);
     live=true;
     const preview=await service.preview('type',user,file);
     assert.equal(preview.errors,0);
@@ -226,17 +227,17 @@ for (const weekly of [false,true]) test((weekly?'Permanent':'Special')+' hours, 
     const token=preview.confirmation!;
     access=false;
     await assert.rejects(service.preview('type',user,file),/Access denied/);
-    await assert.rejects(service.confirm('type',user,file,token),/Access denied/);
+    await assert.rejects(dispatchWithTestApproval(service,'type',user,file,token),/Access denied/);
     access=true;
-    await assert.rejects(service.confirm('type',{...user,id:'other'},file,token),/preview/);
+    await assert.rejects(dispatchWithTestApproval(service,'type',{...user,id:'other'},file,token),/preview/);
     assert.equal(actions.length,0);
     catalog[0].name='Changed';
-    await assert.rejects(service.confirm('type',user,file,token),/preview/);
+    await assert.rejects(dispatchWithTestApproval(service,'type',user,file,token),/preview/);
     catalog[0].name=shops[0].name;
-    const result=await service.confirm('type',user,file,token);
+    const result=await dispatchWithTestApproval(service,'type',user,file,token);
     assert.equal(result.tasks.length,2);
     assert.deepEqual(activated,actions.map(a=>a.id));
-    await assert.rejects(service.confirm('type',user,file,token),/already confirmed/);
+    await assert.rejects(dispatchWithTestApproval(service,'type',user,file,token),/already confirmed/);
     for(const job of actions) {
       const brand=brands.find(b=>b.id===job.brandId)!;
       const ctx={taskId:job.id,hoursScopeValid:true,brand:{...brand,application:{...brand.application,appSecret:'example'}},

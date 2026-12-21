@@ -63,7 +63,7 @@ function harness(keys: string[], sectionIds = ['catalog']) {
   } };
   const catalog = new TaskTypesService(db as never, sections as never, permissions as never);
   const validation = new TaskValidationService(db as never, sections as never, permissions as never, {} as never);
-  const hours = new SpecialHoursController({} as never, {} as never, validation, { brands: async () => [] } as never);
+  const hours = new SpecialHoursController({} as never, {} as never, validation, { brands: async () => [] } as never, {} as never);
   return { grants, catalog, validation, hours, queries };
 }
 

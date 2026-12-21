@@ -11,6 +11,7 @@ import BrandDetail from './pages/brands/BrandDetail';
 import ShopsList from './pages/shops/ShopsList';
 import TasksList from './pages/tasks/TasksList';
 import TaskDetail from './pages/tasks/TaskDetail';
+import HoursApprovalsPage from './pages/tasks/HoursApprovalsPage';
 import NewTaskPage from './pages/tasks/NewTaskPage';
 import TaskTypesList from './pages/task-types/TaskTypesList';
 import TaskTypeDetail from './pages/task-types/TaskTypeDetail';
@@ -92,6 +93,7 @@ export default function App() {
               <Route path="shops" element={protectedPage('brands.view', <ShopsList />)} />
               <Route path="tasks" element={protectedPage('tasks.view', <TasksList />)} />
               <Route path="tasks/new" element={protectedPage(taskCreationPermissions, <NewTaskPage />)} />
+              <Route path="tasks/hours-approvals" element={<HoursApprovalsPage />} />
               <Route path="tasks/:id" element={protectedPage('tasks.view', <TaskDetail />)} />
               <Route path="task-types" element={protectedPage('task_types.manage', <TaskTypesList />)} />
               <Route path="task-types/:id" element={protectedPage('task_types.manage', <TaskTypeDetail />)} />
