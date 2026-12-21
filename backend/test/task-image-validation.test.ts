@@ -51,6 +51,7 @@ function validPng(width: number, height: number) {
 
 function validationService(label: 'Shop Logo' | 'Shop Head Image') {
   const prisma = {
+    taskSubmissionPolicy: { findMany: async () => [] },
     taskType: {
       findUnique: async () => ({
         id: 'task-type-id',

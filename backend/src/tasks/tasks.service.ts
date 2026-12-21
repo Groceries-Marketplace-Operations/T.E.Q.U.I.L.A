@@ -967,12 +967,14 @@ export class TasksService {
 
   async retryStep(taskId: string, stepId: string, requester: JwtUser) {
     const viewer = await this.assertCanActOnStep(taskId, stepId, requester);
+    await this.checkRetryPolicy(taskId,requester);
     await this.engine.retryStep(stepId);
     return this.findOne(taskId, viewer);
   }
 
   async forceRetryStep(taskId: string, stepId: string, requester: JwtUser) {
     const viewer = await this.assertCanActOnStep(taskId, stepId, requester, true);
+    await this.checkRetryPolicy(taskId,requester);
     await this.engine.forceRetryStep(stepId);
     return this.findOne(taskId, viewer);
   }
@@ -981,6 +983,15 @@ export class TasksService {
     const viewer = await this.assertCanActOnStep(taskId, stepId, requester);
     await this.engine.startStep(stepId);
     return this.findOne(taskId, viewer);
+  }
+
+  private async checkRetryPolicy(taskId:string,requester:JwtUser) {
+    const restricted = await this.prisma.task.findFirst({
+      where: {id:taskId, taskType:{submissionPolicy:{is:{restricted:true}},
+        stepDefinitions:{some:{handler:{name:{in:['schedule_update_permanent','schedule_update_dates','schedule_update_business_hours']}}}}}},
+      select:{taskTypeId:true},
+    });
+    if (restricted) await this.validation.assertTaskTypeAccess(restricted.taskTypeId,requester);
   }
 
   private async assertCanActOnStep(

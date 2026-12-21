@@ -101,6 +101,7 @@
   white-space: nowrap;
 }
 .ha-pending, .ha-note { color: var(--amber-text); background: var(--amber-bg); }
+.ha-direct { color: var(--accent); background: var(--accent-muted); }
 .ha-expired { color: var(--text-secondary); background: var(--surface-hover); }
 .ha-approved, .ha-note.ha-ok { color: var(--green-text); background: var(--green-bg); }
 .ha-rejected, .ha-note.ha-error { color: var(--red-text); background: var(--red-bg); }

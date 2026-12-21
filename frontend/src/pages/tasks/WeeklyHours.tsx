@@ -43,7 +43,7 @@ export function WeeklyReview({groups,merchant}:{groups:Brand[];merchant:boolean}
       {[[t('Brands'),groups.length],[t('Stores'),stores.length],[t('Days with breaks'),totals.split],[t('Closed days'),totals.closedDays],[t('Store exceptions'),totals.special]].map(([label,count])=>
         <span key={label}>{label}<strong>{count.toLocaleString(locale)}</strong></span>)}
     </div>
-    <p>{t('Check each store before submitting for approval.')} {totals.special>0 && t('Highlighted days replace brand hours.')}
+    <p>{t('Check the hours for each store.')} {totals.special>0 && t('Highlighted days replace brand hours.')}
     </p>
     <div className="hours-tools">
       <input type="search" className="form-input" aria-label={t('Search changes')} placeholder={t('Search by store, brand or ID')} value={filter} onChange={e=>{setFilter(e.target.value);setPage(0);}}/>

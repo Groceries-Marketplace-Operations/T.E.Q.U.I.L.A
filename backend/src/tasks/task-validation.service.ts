@@ -391,7 +391,7 @@ export class TaskValidationService {
       throw new NotFoundException('Task type is not available');
     }
 
-    const scope = await taskTypeScope(user, this.permissionAccess, this.sectionAccess, true);
+    const scope = await taskTypeScope(user, this.permissionAccess, this.sectionAccess, true, this.prisma);
     assertTaskInScope(scope, taskType);
 
     return taskType;

@@ -300,7 +300,7 @@ test('hours approval gates the whole workbook and records one decision in Postgr
   await service.approve(backup, scheduled.id);
   assert.equal(await db.task.count({ where: { scheduledStart: date, status: 'scheduled' } }), 2);
   assert.equal(activated.length, 2);
-  assert.deepEqual((await service.list(observer)).counts, { pending: 0, rejected: 2, expired: 1, approved: 2 });
+  assert.deepEqual((await service.list(observer)).counts, { pending: 0, rejected: 2, expired: 1, approved: 2, direct: 0 });
   assert.ok(await db.accessControlAudit.count({ where: { actorId: root.id, scopeType: 'hours_approvals' } }));
 
   // Approval closes at the scheduled time, while the file remains available for 24h from upload.
@@ -335,4 +335,56 @@ test('hours approval gates the whole workbook and records one decision in Postgr
   assert.equal(archived.status, 'approved');
   assert.equal(archived.tasks.length, 1);
   assert.equal(archived.reviewer?.id, approved.reviewer?.id);
+
+  // A pending request never silently executes when the policy is switched off.
+  const previous = await request('09:30-17:00');
+  const directFile = await upload('10:30-19:00');
+  const directPreview = await hours.preview(typeId,author,directFile);
+  const directReview = await reviews.save(typeId,author,'Weekly and special',directFile.originalname,directFile.buffer);
+  const send = (mode:string) => service.submit(typeId,author,directFile,directPreview.confirmation!,directReview,{},mode);
+  const before = await db.task.count();
+  await assert.rejects(send('direct'),http(409));
+  assert.equal(await db.task.count(),before);
+  await db.taskSubmissionPolicy.create({data:{taskTypeId:typeId,restricted:true,sectionIds:[sectionId],approvalRequired:false}});
+  assert.equal((await service.access(author)).canSubmit, false);
+  await assert.rejects(send('direct'),http(403));
+  await db.account.update({where:{id:author.id},data:{sectionId}});
+  const enabled = await service.access(author);
+  assert.ok(enabled.canSubmit && !enabled.approvalRequired);
+  await assert.rejects(send('review'),http(409));
+  assert.equal((await service.detail(root,previous.id)).status,'pending');
+  await service.reject(backup,previous.id,'Replace the previous request');
+  await configure([]);
+  assert.equal((await service.access(author)).hasReviewer,false);
+  const update = (approvalRequired:boolean) => db.taskSubmissionPolicy.update({
+    where:{taskTypeId:typeId},data:{approvalRequired},
+  });
+  duringCreation=async()=>{await update(true);};
+  await assert.rejects(send('direct'),http(409));
+  assert.equal(await db.task.count(),before);
+  await update(false);
+  const notified=activated.length;
+  const directResult=await send('direct');
+  assert.equal(directResult.approval.status,'direct');
+  assert.equal(activated.length,notified+2);
+  const detail=await service.detail(observer,directResult.approval.id);
+  assert.equal(detail.status,'direct');
+  assert.equal(detail.reviewer,null);
+  assert.equal(detail.canDecide,false);
+  assert.equal(detail.tasks.length,2);
+  assert.ok((await service.download(observer,detail.id)).bytes.equals(directFile.buffer));
+  assert.equal((await service.list(observer,{status:'direct'})).total,1);
+  await assert.rejects(send('direct'),http(409));
+  assert.equal(await db.task.count(),before+2);
+  const later={scheduleAt:new Date(Date.now()+3600000).toISOString(),timeZone:'America/Mexico_City'};
+  const scheduledPreview=await hours.preview(typeId,author,directFile,later);
+  const laterReview=await reviews.save(typeId,author,'Weekly and special',directFile.originalname,directFile.buffer);
+  const delayed=await service.submit(typeId,author,directFile,scheduledPreview.confirmation!,laterReview,later,'direct');
+  assert.equal(delayed.approval.status,'direct');
+  assert.equal(activated.length,notified+2);
+  assert.ok((await service.detail(author,delayed.approval.id)).tasks.every(t=>t.status==='scheduled'));
+  await db.account.update({where:{id:author.id},data:{sectionId:null}});
+  assert.equal((await service.access({...author,sectionId})).canSubmit,false);
+  await db.taskSubmissionPolicy.update({where:{taskTypeId:typeId},data:{accountIds:[author.id]}});
+  assert.equal((await service.access(author)).canSubmit,true);
 });

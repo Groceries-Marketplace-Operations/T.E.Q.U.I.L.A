@@ -5,7 +5,8 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { AccountRole, ExecutionType, Prisma } from '@prisma/client';
+import { AccountRole, ExecutionType, Prisma, TaskSubmissionPolicy } from '@prisma/client';
+import { createHash } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { AddStepWebhookDto } from './dto/add-step-webhook.dto';
 import { CreateFormFieldDto } from './dto/create-form-field.dto';
@@ -19,7 +20,24 @@ import { JwtUser } from '../auth/types/jwt-user.interface';
 import { PermissionAccessService } from '../access-control/permission-access.service';
 import { assertWorkSchedule } from '../tasks/business-time';
 import { BUSINESS_HOURS_HANDLER } from '../tasks/business-hours';
-import { assertTaskInScope, taskTypeScope } from '../tasks/task-type-access';
+import { assertTaskInScope, isBusinessHoursPilot, taskTypeScope } from '../tasks/task-type-access';
+
+export interface SubmissionPolicyInput {
+  restricted: boolean;
+  sectionIds: string[];
+  accountIds: string[];
+  approvalRequired: boolean;
+  version: string;
+}
+
+function policySettings(policy: TaskSubmissionPolicy | null) {
+  return {
+    restricted: policy?.restricted ?? false,
+    sectionIds: policy?.sectionIds ?? [],
+    accountIds: policy?.accountIds ?? [],
+    approvalRequired: policy?.approvalRequired ?? true,
+  };
+}
 
 const TASK_TYPE_INCLUDE = {
   stepDefinitions: {
@@ -77,7 +95,7 @@ export class TaskTypesService {
     user: JwtUser,
     options: { page?: number; limit?: number; q?: string; forCreation?: boolean } = {},
   ) {
-    const scope = await taskTypeScope(user, this.permissionAccess, this.sectionAccess, !!options.forCreation);
+    const scope = await taskTypeScope(user, this.permissionAccess, this.sectionAccess, !!options.forCreation, this.prisma);
     // Resolve the exact one-step types before paginating, so totals match the
     // visible catalog even if a multi-step workflow also uses this handler.
     const candidates = await this.prisma.taskType.findMany({
@@ -91,8 +109,10 @@ export class TaskTypesService {
     const where: Prisma.TaskTypeWhereInput = options.forCreation ? { active: true } : {};
     if (scope.sectionIds !== null) {
       where.OR = [{ sectionId: { in: scope.sectionIds } }];
+      if (scope.granted.length) where.OR.push({ id: { in: scope.granted } });
       if (scope.businessHours) where.OR.push({ id: { in: pilotIds }, active: true });
     }
+    if (scope.denied.length) where.id = { notIn: scope.denied };
     const catalog = await this.list(options, where);
     return { ...catalog, data: catalog.data.map(type => ({ ...type, businessHours: pilotIds.includes(type.id) })) };
   }
@@ -150,6 +170,86 @@ export class TaskTypesService {
     return taskType;
   }
 
+  private async submissionPolicyContext(db: Prisma.TransactionClient, id: string, user: JwtUser) {
+    const actor = await db.account.findFirst({
+      where: { id: user.id, deletedAt: null, roles: { has: AccountRole.super_admin } },
+      select: { id: true },
+    });
+    if (!actor) throw new ForbiddenException('Only a super admin can manage task submission policies.');
+    const type = await db.taskType.findFirst({
+      where: { id, deletedAt: null },
+      select: {
+        id: true, updatedAt: true, active: true, sectionId: true, submissionPolicy: true,
+        stepDefinitions: { select: { executionType: true, handler: { select: { name: true } } } },
+      },
+    });
+    if (!type) throw new NotFoundException('TaskType not found');
+    const businessHours = isBusinessHoursPilot(type);
+    const [sections, people] = await Promise.all([
+      db.section.findMany({ select: { id: true, name: true }, orderBy: [{ order: 'asc' }, { name: 'asc' }] }),
+      db.account.findMany({
+        where: { deletedAt: null }, orderBy: [{ name: 'asc' }, { id: 'asc' }],
+        select: { id: true, name: true, email: true, sectionId: true },
+      }),
+    ]);
+    const sectionsById = new Set(sections.map(s => s.id));
+    const accountsById = new Set(people.map(p => p.id));
+    const view = (policy: TaskSubmissionPolicy | null) => {
+      const settings = policySettings(policy);
+      const version = createHash('sha256').update(JSON.stringify([
+        type.id, type.updatedAt, businessHours, policy?.updatedAt, settings,
+      ])).digest('hex');
+      return {
+        ...settings, businessHours, version, sections, people,
+        sectionIds: settings.sectionIds.filter(key => sectionsById.has(key)),
+        accountIds: settings.accountIds.filter(key => accountsById.has(key)),
+      };
+    };
+    return { current: view(type.submissionPolicy), before: policySettings(type.submissionPolicy),
+      sectionsById, accountsById, view };
+  }
+
+  async getSubmissionPolicy(id: string, user: JwtUser) {
+    return (await this.submissionPolicyContext(this.prisma, id, user)).current;
+  }
+
+  async saveSubmissionPolicy(id: string, user: JwtUser, input: SubmissionPolicyInput) {
+    return this.prisma.$transaction(async tx => {
+      // Coordinate policy changes with hours submissions and final approval decisions.
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(732943002)::text`;
+      const { current, before, sectionsById, accountsById, view } = await this.submissionPolicyContext(tx, id, user);
+      if (!input || typeof input.restricted !== 'boolean' || typeof input.approvalRequired !== 'boolean' ||
+          !Array.isArray(input.sectionIds) || !Array.isArray(input.accountIds) ||
+          typeof input.version !== 'string' || !input.version ||
+          Object.keys(input).some(key => !['restricted', 'approvalRequired', 'sectionIds', 'accountIds', 'version'].includes(key))) {
+        throw new BadRequestException('Provide the current version, access settings and approval setting.');
+      }
+      if (input.version !== current.version) throw new ConflictException('This policy changed. Reload before saving.');
+      if (!current.businessHours && input.approvalRequired !== current.approvalRequired) {
+        throw new BadRequestException('Only Business Hours Update supports changing approval requirements.');
+      }
+      const selected = (ids: string[], valid: Set<string>) => {
+        if (new Set(ids).size !== ids.length || ids.some(key => !valid.has(key))) {
+          throw new BadRequestException('Select existing sections and active accounts only once.');
+        }
+        return input.restricted ? [...ids].sort() : [];
+      };
+      // A restricted policy with both lists empty deliberately allows only super admins.
+      const after = {
+        restricted: input.restricted, approvalRequired: input.approvalRequired,
+        sectionIds: selected(input.sectionIds, sectionsById),
+        accountIds: selected(input.accountIds, accountsById),
+      };
+      const saved = await tx.taskSubmissionPolicy.upsert({
+        where: { taskTypeId: id }, create: { taskTypeId: id, ...after }, update: after,
+      });
+      await tx.accessControlAudit.create({
+        data: { actorId: user.id, scopeType: 'task_submission_policy', scopeKey: id, before, after },
+      });
+      return view(saved);
+    });
+  }
+
   async managementOptions(user: JwtUser) {
     const sectionIds = this.managementSectionIds(user);
     const sectionWhere = sectionIds === null ? {} : { id: { in: sectionIds } };
@@ -183,7 +283,7 @@ export class TaskTypesService {
   async findCatalogItem(id: string, user: JwtUser, forCreation = false) {
     const taskType = await this.findOne(id);
     if (forCreation && !taskType.active) throw new NotFoundException('Task type is not available');
-    const scope = await taskTypeScope(user, this.permissionAccess, this.sectionAccess, forCreation);
+    const scope = await taskTypeScope(user, this.permissionAccess, this.sectionAccess, forCreation, this.prisma);
     if (assertTaskInScope(scope, taskType) === 'business-hours') {
       // The pilot has its own template and needs no assignment or webhook metadata.
       return { ...taskType, templates: [], stepDefinitions: taskType.stepDefinitions.map(step => ({

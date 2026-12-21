@@ -1,0 +1,110 @@
+.tt-type-card .tt-policy-trigger { margin-left: auto; }
+.tt-page-header .page-actions { flex-wrap: wrap; }
+dialog.tt-policy {
+  width: min(690px, calc(100vw - 28px));
+  max-width: none;
+  max-height: min(90dvh, 910px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  font-size: .84rem;
+  line-height: 1.45;
+  text-align: left;
+  cursor: auto;
+  white-space: normal;
+  box-shadow: var(--shadow-sm);
+}
+.tt-policy::backdrop { background: var(--overlay); }
+.tt-policy .modal-header, .tt-policy .modal-footer {
+  position: sticky;
+  background: var(--surface);
+  z-index: 1;
+  margin: 0;
+  gap: 10px;
+  padding: 16px 22px;
+}
+.tt-policy .modal-header { top: 0; border-bottom: 1px solid var(--border); }
+.tt-policy .modal-footer { bottom: 0; align-items: center; flex-wrap: wrap; }
+.tt-policy .modal-footer span { margin-right: auto; color: var(--green-text); font-weight: 600; }
+.tt-policy h2 { overflow-wrap: anywhere; }
+.tt-policy .modal-close { font-size: 1.5rem; padding: 2px 6px; }
+.tt-policy > .error-banner, .tt-policy > p { margin: 16px 22px; }
+.tt-policy .error-banner button { margin-left: 8px; }
+.tt-policy-body { min-width: 0; border: 0; margin: 18px 22px; padding: 0; }
+.tt-policy-body legend { font-size: .92rem; font-weight: 700; margin-bottom: 10px; }
+.tt-policy-body label { display: flex; gap: 9px; align-items: center; cursor: pointer; }
+.tt-policy-body :is([type=checkbox], [type=radio]) { width: 16px; height: 16px; accent-color: var(--accent); flex-shrink: 0; }
+.tt-policy-body small { display: block; font-size: .76rem; color: var(--text-secondary); margin-top: 2px; }
+.tt-policy-body p { margin: 12px 0; color: var(--text-secondary); font-size: .8rem; }
+.tt-policy-modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.tt-policy-modes label, .tt-policy-hours, .tt-policy-picker {
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
+.tt-policy-modes label { padding: 12px; align-items: flex-start; }
+.tt-policy-modes input { margin-top: 2px; }
+.tt-policy-modes label.active { background: var(--accent-muted); border-color: var(--accent); }
+.tt-policy-picker { overflow: hidden; }
+.tt-policy-tabs { display: flex; gap: 14px; border-bottom: 1px solid var(--border); padding: 0 12px; }
+.tt-policy-tabs button {
+  font: inherit;
+  font-weight: 600;
+  font-size: .8rem;
+  padding: 11px 6px 9px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.tt-policy-tabs button[aria-pressed=true] { color: var(--accent); border-color: var(--accent); }
+.tt-policy-search { display: flex; padding: 10px 12px; flex-wrap: wrap; gap: 10px; }
+.tt-policy-search input[type=search] { flex: 1 1 220px; min-width: 0; }
+.tt-policy-search label { font-size: .77rem; }
+.tt-policy-list { max-height: clamp(135px, 24vh, 252px); overflow-y: auto; overscroll-behavior: contain; }
+.tt-policy-list label { padding: 8px 12px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.tt-policy-list label:hover { background: var(--surface-hover); }
+.tt-policy-list label:has(:checked) { background: var(--accent-muted); }
+.tt-policy-list em {
+  font-size: .72rem;
+  font-style: normal;
+  border-radius: 6px;
+  padding: 2px 7px;
+  margin-left: auto;
+  color: var(--blue-text);
+  background: var(--blue-bg);
+  white-space: nowrap;
+}
+.tt-policy-list p { padding: 12px; text-align: center; }
+.tt-policy-body .tt-policy-warning { color: var(--amber-text); background: var(--amber-bg); padding: 10px 12px; border-radius: 8px; }
+.tt-policy-hours { background: var(--surface-2); padding: 14px; margin-top: 16px; }
+.tt-policy-hours label { justify-content: space-between; }
+.tt-policy-hours p { margin: 6px 0 0; }
+.tt-policy-hours input[role=switch] {
+  order: 1;
+  appearance: none;
+  width: 36px;
+  height: 21px;
+  border-radius: 12px;
+  padding: 3px;
+  background: var(--text-muted);
+  cursor: pointer;
+}
+.tt-policy-hours input[role=switch]::before {
+  content: '';
+  display: block;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: white;
+}
+.tt-policy-hours input[role=switch]:checked { background: var(--accent); }
+.tt-policy-hours input[role=switch]:checked::before { transform: translateX(15px); }
+@media (max-width: 530px) {
+  .tt-policy-modes { grid-template-columns: 1fr; }
+  .tt-policy .modal-footer, .tt-policy .modal-header { padding: 12px 14px; }
+  .tt-policy-body { margin: 14px; }
+  .tt-policy-list em { white-space: normal; min-width: 68px; }
+  .tt-policy .modal-footer span { flex-basis: 100%; }
+}

@@ -21,7 +21,7 @@ type Preview = {
   reviewId:string|null; simulation:boolean; scheduleAt:string|null; timeZone:string|null;
   confirmation:string|null; live:boolean; merchant:boolean;
 };
-type Result = {approval: {id:string; status:'pending'; createdAt:string}; simulation:boolean; tasks:[]};
+type Result = {approval: {id:string; status:'pending'|'direct'; createdAt:string}; simulation:boolean; tasks:Array<{id:string}>};
 const approvalInbox = '/tasks/hours-approvals';
 const PAGE = 40;
 async function message(error: unknown) {
@@ -267,7 +267,9 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
   const navigate=useNavigate();
   const queryClient=useQueryClient();
   const access=useHoursApprovalAccess();
-  const canRequest=access.isSuccess && access.data.canSubmit && access.data.hasReviewer;
+  const approvalRequired=access.data?.approvalRequired!==false;
+  const approvalMode=approvalRequired?'review':'direct';
+  const canRequest=access.isSuccess && access.data.canSubmit && (!approvalRequired || access.data.hasReviewer);
   const examples=hoursGuide(lang);
   const base='/tasks/special-hours/'+taskTypeId;
   const picker=useRef<HTMLInputElement>(null);
@@ -275,7 +277,8 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
   const [error,setError] = useState('');
   const [file,setFile] = useState<File>();
   const [original,setOriginal] = useState<Preview>();
-  const [consent,setConsent] = useState(false);
+  const [agreedMode,setAgreedMode]=useState<typeof approvalMode|null>(null);
+  const consent=agreedMode===approvalMode;
   const [when,setWhen]=useState(initialTiming);
   const [timed,setTimed]=useState<Preview>();
   const [timingError,setTimingError]=useState('');
@@ -299,7 +302,7 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
     if(!instant||!original?.reviewId)return;
     const ctrl=new AbortController();
     const expiredTimer=setInterval(()=>{
-      if(Date.parse(instant)<=Date.now()){setNow(Date.now());setConsent(false);clearInterval(expiredTimer);}
+      if(Date.parse(instant)<=Date.now()){setNow(Date.now());setAgreedMode(null);clearInterval(expiredTimer);}
     },1000);
     const timer=setTimeout(async()=>{
       if(Date.parse(instant)<=Date.now())return;
@@ -316,7 +319,7 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
   },[base,original,instant,when.zone]);
 
   function changeTime(next:When) {
-    setConsent(false);setWhen(next);setTimed(undefined);setNow(Date.now());setTimingError('');setError('');
+    setAgreedMode(null);setWhen(next);setTimed(undefined);setNow(Date.now());setTimingError('');setError('');
   }
   function clear(){
     changeTime(initialTiming);setOriginal(undefined);setFile(undefined);
@@ -349,12 +352,13 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
     try {
       const form = new FormData();form.append('file',file);form.append('confirmation',active.confirmation);
       form.append('reviewId',active.reviewId);
+      form.append('approvalMode',approvalMode);
       if(when.later&&instant){form.append('scheduleAt',instant);form.append('timeZone',when.zone);}
       const {data}=await client.post<Result>(base+'/confirm',form);
       void queryClient.invalidateQueries({queryKey:['hours-approvals']});
       void queryClient.invalidateQueries({queryKey:['hours-approval-access']});
       if (!data.approval?.id) {
-        setConsent(false);
+        setAgreedMode(null);
         setError('Check My requests before submitting again.');
         return;
       }
@@ -363,7 +367,7 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
       const reason=await message(e);
       setError(reason==='Network Error' || /^timeout of \d+ms exceeded$/i.test(reason)
         ? 'Check My requests before submitting again.' : reason);
-      setConsent(false);
+      setAgreedMode(null);
       void access.refetch();
     } finally {setBusy('');}
   }
@@ -377,13 +381,14 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
       <Link to={approvalInbox+'?mine=true'} className="btn btn-ghost">{t('My requests')}</Link>
     </header>
     <div className="hours-notice hp-approval" role="status">
-      <strong>{t('Approval required')}</strong>
-      {access.isPending ? t('Checking reviewer availability…') : access.isError ?
+      <strong>{t(!access.isSuccess ? 'Request settings' : approvalRequired ? 'Approval required' : 'Direct submission')}</strong>
+      {access.isPending ? t('Checking access…') : access.isError ?
         t('Could not check approval access. Try again before submitting.')
         : !access.data.canSubmit ? t('Ask a super administrator for access to submit hours requests.')
+        : !approvalRequired ? t('Confirming creates the tasks without review. You can track them in My requests.')
         : !access.data.hasReviewer ? t('You can check your Excel file. A super administrator must assign a reviewer other than you before you can submit it.')
         : t('Another authorized person must approve your request before Tequila creates any tasks.')}
-      {access.data?.canManage && !access.data.hasReviewer &&
+      {approvalRequired && access.data?.canManage && !access.data.hasReviewer &&
         <Link to={approvalInbox+'?people=true'}>{t('Manage reviewers')}</Link>}
       {!canRequest && !access.isPending && <button type="button" className="hp-text" disabled={access.isFetching}
         onClick={()=>void access.refetch()}>{t('Refresh')}</button>}
@@ -400,7 +405,7 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
         <strong>{busy==='review'?t('Checking stores and hours…'):file?.name || t('Upload completed Excel or drop it here')}</strong>
         <small>{file?t('Choose a different file'):t('Excel .xlsx · Up to 5 MB')}</small>
       </button>
-      <p className="hours-preview-note">{t('Check the calendar and choose when the approved hours should take effect.')}</p>
+      <p className="hours-preview-note">{t('Check the calendar and choose when the hours should take effect.')}</p>
 
         <BrandExamples key={taskTypeId} base={base}/>
         <HoursGuides key={taskTypeId+"-guides"} taskTypeId={taskTypeId}/>
@@ -425,22 +430,33 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
         <aside className="hours-notice hp-warning" role="note">
           <strong>{t('Updating existing hours')}</strong> {examples.notice}
         </aside>
-        <HoursTiming now={now} value={when} onChange={changeTime} disabled={!!busy} scheduleAt={instant}
+        <HoursTiming approvalRequired={approvalRequired} simulation={original.simulation} now={now} value={when} onChange={changeTime} disabled={!!busy} scheduleAt={instant}
           pending={validTime&&!timed&&!timingError} errors={timeIssues}/>
         {original.live&&when.later&&<p className="hours-notice">{t('Tequila checks scheduled updates every 5 minutes. A request for 09:02 can start at 09:05.')}</p>}
         <HoursCalendar groups={preview.groups} effectiveFrom={when.later&&validTime?when.date:undefined}/>
         <HoursDetails preview={preview}/>
         <div className="hours-confirm">
           {original.live||original.simulation ? <>
-            <div className="hp-review-deadline">
-              <strong>{t('Approval deadline')}</strong>
-              <p>{!canRequest ? t('Check reviewer access at the top of this page before submitting.') : when.later
-                ? t('Approval must arrive within 24 hours of the preview and before the scheduled time. Otherwise the request expires.')
-                : t('The reviewer has 24 hours from the preview. After approval, Tequila starts processing the changes.')}</p>
+            <div className="hp-review-deadline" role="status">
+              <strong>{t(!canRequest ? 'Request settings' : approvalRequired ? 'Approval deadline' : 'Direct submission')}</strong>
+              <p>{t(!canRequest ? 'Check the notice at the top of this page before submitting.'
+                : approvalRequired
+                  ? when.later
+                    ? 'Approval must arrive within 24 hours of the preview and before the scheduled time. Otherwise the request expires.'
+                    : 'The reviewer has 24 hours from the preview. After approval, Tequila starts processing the changes.'
+                  : original.simulation ? 'Local simulation. Nothing will be sent to DiDi.'
+                  : when.later
+                    ? 'Tequila will schedule the changes for all included stores. No reviewer will check them before they are sent to DiDi.'
+                    : 'Tequila will start sending the changes for all included stores to DiDi without waiting for approval.')}</p>
             </div>
-            <label><input type="checkbox" checked={consent} disabled={!!busy||!allowed} onChange={e=>setConsent(e.target.checked)}/> {t('I checked all changes, including closures and rows hidden by filters.')}</label>
+            <label><input type="checkbox" checked={consent} disabled={!!busy||!allowed} onChange={e=>setAgreedMode(e.target.checked ? approvalMode : null)}/>
+              {t(approvalRequired || original.simulation
+                ? 'I checked all changes, including closures and rows hidden by filters.'
+                : 'I authorize sending all changes to DiDi without review, including closures and rows hidden by filters.')}</label>
             <button type="button" className="btn btn-primary" disabled={!!busy || !consent || !allowed} onClick={submit}>
-              {busy==='confirm'?t('Submitting…'):t('Send for approval')}
+              {t(busy==='confirm' ? 'Submitting…' : approvalRequired ? 'Send for approval'
+                : original.simulation ? (when.later ? 'Schedule simulation' : 'Run simulation')
+                : when.later ? 'Schedule update' : 'Send to DiDi now')}
             </button>
           </> : <strong>{t('Preview only. No tasks will be created or changes sent to DiDi.')}</strong>}
         </div>
