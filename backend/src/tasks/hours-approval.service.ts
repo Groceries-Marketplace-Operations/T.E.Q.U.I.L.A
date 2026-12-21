@@ -67,8 +67,9 @@ export class HoursApprovalService {
   async access(user:JwtUser) {
     const {user:actor,canReview,canManage,canViewAll}=await this.actor(this.prisma,user.id);
     const type = await this.prisma.taskType.findFirst({
-      where:{active:true,deletedAt:null,stepDefinitions:{some:{handler:{name:BUSINESS_HOURS_HANDLER}}}},select:{id:true},
+      where:{active:true,deletedAt:null,stepDefinitions:{some:{handler:{name:BUSINESS_HOURS_HANDLER}}}},select:{id:true,submissionPolicy:{select:{approvalRequired:true}}},
     });
+    const approvalRequired=type?.submissionPolicy?.approvalRequired ?? true;
     let canSubmit=false;
     if (type) {
       try { await this.hours.context(type.id,actor); canSubmit=true; }
@@ -80,7 +81,7 @@ export class HoursApprovalService {
     const pendingCount=canViewAll ? await this.prisma.hoursApprovalRequest.count({
       where:{status:'pending',expiresAt:{gt:new Date()}},
     }) : 0;
-    return {canReview,canManage,canViewAll,canSubmit,hasReviewer,pendingCount};
+    return {canReview,canManage,canViewAll,canSubmit,hasReviewer,pendingCount,approvalRequired};
   }
 
   private async roster(db:Db, user:JwtUser) {
@@ -126,7 +127,7 @@ export class HoursApprovalService {
   }
 
   async submit(taskTypeId:string,user:JwtUser,file:Express.Multer.File,confirmation:string,
-               reviewId:string,options:HoursSchedule={}) {
+               reviewId:string,options:HoursSchedule={},approvalMode:unknown='review') {
     const actor=await this.actor(this.prisma,user.id);
     if (typeof reviewId!=='string' || !/^\d{13}-[a-f0-9-]{36}$/.test(reviewId)) {
       throw new BadRequestException('Vuelve a validar el Excel antes de solicitar la aprobación.');
@@ -136,11 +137,19 @@ export class HoursApprovalService {
     if (!copy.bytes.equals(file.buffer)) throw changed();
     const groups=this.hours.previewGroups(plan);
     const expiresAt=new Date(Math.min(hoursFileExpiresAt(reviewId),plan.scheduleAt?Date.parse(plan.scheduleAt):Infinity));
-    const approval=await this.prisma.$transaction(async tx=>{
+    const direct=approvalMode==='direct';
+    if (!direct && approvalMode!=='review') throw new BadRequestException('Invalid approval mode');
+    const requestId=reviewId.slice(14);
+    const save=async (tx:Db)=>{
       await this.lock(tx);
       const now=new Date();
       if (expiresAt<=now) throw unavailable();
-      if (!await this.anotherReviewer(tx,user.id)) {
+      const policy=await tx.taskSubmissionPolicy.findUnique({where:{taskTypeId},select:{approvalRequired:true}});
+      if (direct === (policy?.approvalRequired ?? true)) {
+        throw new ConflictException('Cambió el requisito de aprobación. Actualiza la página y revisa el envío.');
+      }
+      await this.revalidate(tx,taskTypeId,user.id,plan.plans[0].type.updatedAt);
+      if (!direct && !await this.anotherReviewer(tx,user.id)) {
         throw new ConflictException('No hay otro aprobador disponible. Pide al superadministrador que designe uno.');
       }
       const existing=await tx.hoursApprovalRequest.findFirst({
@@ -150,15 +159,28 @@ export class HoursApprovalService {
       if (existing) throw new ConflictException('Esta carga ya tiene una solicitud. Consúltala en la bandeja de horarios.');
       return tx.hoursApprovalRequest.create({
         data:{
-          taskTypeId,reviewId,filename:copy.name,requesterId:user.id,fingerprint:plan.fingerprint,
+          id:requestId,status:direct?'direct':'pending',taskTypeId,reviewId,filename:copy.name,requesterId:user.id,fingerprint:plan.fingerprint,
           scheduleAt:plan.scheduleAt?new Date(plan.scheduleAt):null,timeZone:plan.timeZone,expiresAt,
           simulation:plan.simulation,weekly:groups.some(g=>g.weekly),special:groups.some(g=>!g.weekly),
           brands:[...new Set(groups.map(g=>g.brand))],
           shops:new Set(groups.flatMap(g=>g.shops.map(s=>s.shopId))).size,
         },select:{id:true,createdAt:true,status:true,expiresAt:true},
       });
+    };
+    if (!direct) {
+      const approval=await this.prisma.$transaction(save);
+      return {approval,simulation:plan.simulation,scheduleAt:plan.scheduleAt,timeZone:plan.timeZone,tasks:[]};
+    }
+    // Persist the direct decision and its jobs atomically. No worker starts before the policy recheck commits.
+    let directRow:Awaited<ReturnType<typeof save>> | undefined;
+    const execution=await this.hours.dispatchValidated(plan,actor.user,requestId,async (tx,tasks)=>{
+      directRow=await save(tx);
+      await tx.hoursApprovalTask.createMany({
+        data:tasks.map(t=>({requestId,taskId:t.id,weekly:t.weekly,brand:t.brand})),
+      });
     });
-    return {approval,simulation:plan.simulation,scheduleAt:plan.scheduleAt,timeZone:plan.timeZone,tasks:[]};
+    if (!directRow) throw changed();
+    return {approval:directRow,...execution};
   }
 
   private async row(row:FullRow,actor:{user:{id:string};canReview:boolean},now:Date) {
@@ -172,7 +194,7 @@ export class HoursApprovalService {
   async list(user:JwtUser,filters:ApprovalFilters={}) {
     const actor=await this.actor(this.prisma,user.id);
     const {mine=false,status='all',search='',page=1}=filters;
-    if (typeof search!=='string' || search.length>120 || !['all','pending','approved','rejected','expired'].includes(status)
+    if (typeof search!=='string' || search.length>120 || !['all','pending','approved','rejected','expired','direct'].includes(status)
         || ![true,false,'true','false'].includes(mine) || !['string','number'].includes(typeof page)
         || !/^[1-9]\d{0,5}$/.test(String(page))) throw new BadRequestException('Filtros no válidos.');
     const now=new Date(), limit=20, term=search.trim();
@@ -190,17 +212,17 @@ export class HoursApprovalService {
     }
     const conditions:Record<string,Prisma.HoursApprovalRequestWhereInput>={
       pending:{status:'pending',expiresAt:{gt:now}},expired:{status:'pending',expiresAt:{lte:now}},
-      approved:{status:'approved'},rejected:{status:'rejected'},
+      approved:{status:'approved'},rejected:{status:'rejected'},direct:{status:'direct'},
     };
     const count=(key:string)=>this.prisma.hoursApprovalRequest.count({where:{...where,...conditions[key]}});
-    const [rows,pending,approved,rejected,expired]=await this.prisma.$transaction([
+    const [rows,pending,approved,rejected,expired,direct]=await this.prisma.$transaction([
       this.prisma.hoursApprovalRequest.findMany({where:{...where,...conditions[status]},include:includePeople,
         orderBy:[{createdAt:'desc'},{id:'desc'}],take:limit,skip:(Number(page)-1)*limit}),
-      count('pending'),count('approved'),count('rejected'),count('expired'),
+      count('pending'),count('approved'),count('rejected'),count('expired'),count('direct'),
     ],{isolationLevel:'RepeatableRead'});
-    const counts={pending,approved,rejected,expired};
+    const counts={pending,approved,rejected,expired,direct};
     return {data:await Promise.all(rows.map(row=>this.row(row,actor,now))),counts,page:Number(page),limit,
-      total:status==='all'?pending+approved+rejected+expired:counts[status as keyof typeof counts]};
+      total:status==='all'?pending+approved+rejected+expired+direct:counts[status as keyof typeof counts]};
   }
 
   private async loadPlan(row:HoursApprovalRequest) {
@@ -264,23 +286,27 @@ export class HoursApprovalService {
     return row;
   }
 
+  private async revalidate(tx:Db,taskTypeId:string,requesterId:string,typeUpdatedAt?:Date) {
+      // The author may have lost access while a large workbook was being prepared.
+      const author=await tx.account.findFirst({where:{id:requesterId,deletedAt:null},select:accountFields});
+      const type=await tx.taskType.findFirst({
+        where:{id:taskTypeId,deletedAt:null,active:true,updatedAt:typeUpdatedAt},
+        select:{id:true,sectionId:true,active:true,stepDefinitions:{select:{executionType:true,handler:{select:{name:true}}}}},
+      });
+      if (!author || !type || !isBusinessHoursPilot(type)) throw changed();
+      // Read current overrides and section grants in this transaction, bypassing the usual 30s cache.
+      const db=tx as PrismaService;
+      const scope=await taskTypeScope(author,new PermissionAccessService(db),new SectionAccessService(db),true,tx);
+      try { assertTaskInScope(scope,type); }
+      catch (error) { if (error instanceof ForbiddenException) throw changed(); throw error; }
+  }
+
   private async record(tx:Db,row:HoursApprovalRequest,user:JwtUser,status:'approved'|'rejected',comment:string|null,typeUpdatedAt?:Date) {
     await this.lock(tx);
     const actor=await this.actor(tx,user.id);
     if (!actor.canReview || row.requesterId===user.id) throw denied();
     if (status==='approved') {
-      // The author may have lost access while a large workbook was being prepared.
-      const author=await tx.account.findFirst({where:{id:row.requesterId,deletedAt:null},select:accountFields});
-      const type=await tx.taskType.findFirst({
-        where:{id:row.taskTypeId,deletedAt:null,active:true,updatedAt:typeUpdatedAt},
-        select:{sectionId:true,active:true,stepDefinitions:{select:{executionType:true,handler:{select:{name:true}}}}},
-      });
-      if (!author || !type || !isBusinessHoursPilot(type)) throw changed();
-      // Read current overrides and section grants in this transaction, bypassing the usual 30s cache.
-      const db=tx as PrismaService;
-      const scope=await taskTypeScope(author,new PermissionAccessService(db),new SectionAccessService(db),true);
-      try { assertTaskInScope(scope,type); }
-      catch (error) { if (error instanceof ForbiddenException) throw changed(); throw error; }
+      await this.revalidate(tx,row.taskTypeId,row.requesterId,typeUpdatedAt);
     }
     const now=new Date();
     const result=await tx.hoursApprovalRequest.updateMany({
@@ -305,7 +331,7 @@ export class HoursApprovalService {
       if (e instanceof ForbiddenException || e instanceof NotFoundException || e instanceof BadRequestException) throw changed();
       throw e;
     });
-    await this.hours.dispatchApproved(current.plan,current.user,row.id,async (tx,tasks)=>{
+    await this.hours.dispatchValidated(current.plan,current.user,row.id,async (tx,tasks)=>{
       await this.record(tx,row,user,'approved',note,current.plan.plans[0].type.updatedAt);
       await tx.hoursApprovalTask.createMany({
         data:tasks.map(t=>({requestId:id,taskId:t.id,weekly:t.weekly,brand:t.brand})),

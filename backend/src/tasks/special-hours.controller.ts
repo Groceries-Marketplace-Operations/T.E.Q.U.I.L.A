@@ -18,7 +18,7 @@ import { TaskValidationService } from './task-validation.service';
 import { HoursCatalogService } from './hours-catalog.service';
 import { SpecialHoursService } from './special-hours.service';
 
-const upload = FileInterceptor('file', {storage:memoryStorage(), limits:{fileSize:HOURS_FILE_LIMIT, files:1, fields:4, fieldSize:512}});
+const upload = FileInterceptor('file', {storage:memoryStorage(), limits:{fileSize:HOURS_FILE_LIMIT, files:1, fields:5, fieldSize:512}});
 
 @Controller('tasks/special-hours/:taskTypeId')
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -141,7 +141,8 @@ export class SpecialHoursController {
   @UseInterceptors(upload)
   confirm(@Param('taskTypeId',ParseUUIDPipe) type: string, @CurrentUser() user: JwtUser,
     @UploadedFile() file: Express.Multer.File, @Body('confirmation') confirmation: string, @Body('reviewId') reviewId: string,
-    @Body('scheduleAt') scheduleAt?:string, @Body('timeZone') timeZone?:string) {
-    return this.approvals.submit(type,user,file,confirmation,reviewId,{scheduleAt,timeZone});
+    @Body('scheduleAt') scheduleAt?:string, @Body('timeZone') timeZone?:string,
+    @Body('approvalMode') approvalMode?:string) {
+    return this.approvals.submit(type,user,file,confirmation,reviewId,{scheduleAt,timeZone},approvalMode);
   }
 }

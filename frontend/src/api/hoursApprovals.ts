@@ -8,12 +8,13 @@ export interface HoursApprovalAccess {
   canViewAll: boolean;
   canSubmit: boolean;
   hasReviewer: boolean;
+  approvalRequired?: boolean;
   pendingCount: number;
 }
 
 type Identity = { id: string; name: string };
 export type ApprovalMode = 'none' | 'observer' | 'reviewer';
-export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired';
+export type ApprovalStatus = 'pending' | 'direct' | 'approved' | 'rejected' | 'expired';
 export type HoursPeople = {
   version: string;
   people: Array<Identity & { email: string; mode: ApprovalMode }>;

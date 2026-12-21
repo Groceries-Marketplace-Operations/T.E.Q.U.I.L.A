@@ -5,5 +5,5 @@ import type { SpecialHoursService } from '../../src/tasks/special-hours.service'
 export async function dispatchWithTestApproval(service: SpecialHoursService,
     ...args: Parameters<SpecialHoursService['validateSubmission']>) {
   const {plan,signature} = await service.validateSubmission(...args);
-  return service.dispatchApproved(plan,args[1],signature,async () => {});
+  return service.dispatchValidated(plan,args[1],signature,async () => {});
 }

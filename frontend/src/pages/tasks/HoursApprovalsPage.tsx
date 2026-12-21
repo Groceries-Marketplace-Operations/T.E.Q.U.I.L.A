@@ -20,7 +20,10 @@ import './hours-workspace.css';
 import './hours-approvals.css';
 
 const labels = {
-  intro: ['Revisa cada solicitud antes de que se envíe a DiDi.', 'Review each request before it is sent to DiDi.', '发送到 DiDi 前请审核每份申请。'],
+  intro: ['Revisa las solicitudes pendientes y consulta los envíos anteriores.', 'Review pending requests and check past submissions.', '审核待处理申请并查看过往提交。'],
+  directIntro: ['Las nuevas solicitudes se procesan sin aprobación. Las pendientes todavía necesitan revisión.', 'New requests go through without approval. Pending requests still need review.', '新申请无需审批。待处理的申请仍须审核。'],
+  direct: ['Sin aprobación', 'No approval required', '无需审批'],
+  directReview: ['Envío directo', 'Direct submission', '直接提交'],
   ownIntro: ['Consulta el estado de tus solicitudes y los comentarios de revisión.', 'Track your requests and review comments.', '跟踪你的申请和审核意见。'],
   observerIntro: ['Consulta las solicitudes y las decisiones del equipo.', 'Follow requests and decisions across the team.', '查看团队的申请和审核决定。'],
   back: ['Volver a la bandeja', 'Back to requests', '返回申请列表'],
@@ -82,8 +85,8 @@ const labels = {
   personSearch: ['Buscar por nombre o correo', 'Search by name or email', '按姓名或邮箱搜索'],
   rights: ['Los revisores pueden aprobar o rechazar solicitudes ajenas. Quienes tienen solo consulta ven el historial sin tomar decisiones.', 'Reviewers can approve or reject other people’s requests. Viewers can see the history without making decisions.', '审核人可批准或拒绝他人的申请。查看者可查看记录，但不能作决定。'],
   super: ['Para aprobar, incluso un superadministrador debe estar designado como revisor.', 'Even a super admin must be listed as a reviewer to approve.', '超级管理员也必须被指定为审核人才能批准。'],
-  noTeam: ['Sin revisores, nadie podrá aprobar solicitudes.', 'Without reviewers, no requests can be approved.', '未指定审核人时，所有申请均无法批准。'],
-  oneReviewer: ['Con un solo revisor, sus propias solicitudes no tendrán quién las apruebe.', 'A sole reviewer will have no one to approve their requests.', '只有一名审核人时，其本人发起的申请无人可批。'],
+  noTeam: ['Las solicitudes que requieran aprobación quedarán pendientes hasta que haya revisores.', 'Requests that need approval will remain pending until a reviewer is assigned.', '需要审批的申请将保持待处理状态，直至指定审核人。'],
+  oneReviewer: ['Cuando se requiera aprobación, el único revisor necesitará a otra persona que apruebe sus solicitudes.', 'When approval is required, a sole reviewer needs someone else to approve their requests.', '需要审批时，唯一的审核人须由其他人审批其本人的申请。'],
   save: ['Guardar cambios', 'Save changes', '保存更改'],
   changes: ['Cambios sin guardar', 'Unsaved changes', '未保存的更改'],
   discard: ['Descartar cambios', 'Discard changes', '放弃更改'],
@@ -93,6 +96,7 @@ const labels = {
 } as const;
 
 const singular = {
+  direct: labels.direct,
   pending: ['Pendiente', 'Pending', '待审核'],
   approved: ['Aprobada', 'Approved', '已批准'],
   rejected: ['Rechazada', 'Rejected', '已拒绝'],
@@ -105,7 +109,7 @@ function useCopy() {
   const stamp = (iso: string) => new Date(iso).toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' });
   const timing = (row: ApprovalRow) => row.scheduleAt
     ? describeTiming(row.scheduleAt, row.timeZone || defaultZone, locale)
-    : t('After approval');
+    : t(row.status === 'direct' ? 'On confirmation' : 'After approval');
   const scope = (row: ApprovalRow) => row.weekly && row.special ? l('combined') : t(row.weekly ? 'Permanent hours' : 'Special dates');
   return { l, t, stamp, scope, timing, locale, statusLabel: (s: ApprovalStatus) => singular[s][index] };
 }
@@ -185,7 +189,7 @@ function Pager({ page, pages, onPage }: { page: number; pages: number; onPage: (
 }
 
 
-const statuses = ['pending', 'approved', 'rejected', 'expired', 'all'] as const;
+const statuses = ['pending', 'approved', 'direct', 'rejected', 'expired', 'all'] as const;
 type StatusFilter = typeof statuses[number];
 
 function Inbox({ access, accountId, mine, query, setQuery }: {
@@ -195,7 +199,8 @@ function Inbox({ access, accountId, mine, query, setQuery }: {
   const text = useT();
   const [params, setParams] = useSearchParams();
   const wanted = params.get('status');
-  const status = statuses.find(s => s === wanted) ?? (mine ? 'all' : 'pending');
+  const direct = access.approvalRequired === false;
+  const status = statuses.find(s => s === wanted) ?? (mine || direct ? 'all' : 'pending');
   const page = Math.max(1, Math.min(100000, Number.parseInt(params.get('page') ?? '1', 10) || 1));
   const [search, setSearch] = useState(query.trim());
   useEffect(() => {
@@ -225,15 +230,15 @@ function Inbox({ access, accountId, mine, query, setQuery }: {
     return '?' + updated.toString();
   }
   const result = list.isError ? undefined : list.data;
-  const canDecide = (row: ApprovalRow) => access.canReview && row.canDecide && row.requester.id !== accountId;
+  const canDecide = (row: ApprovalRow) => row.status === 'pending' && access.canReview && row.canDecide && row.requester.id !== accountId;
   const total = result && Object.values(result.counts).reduce((n, count) => n + count, 0);
   const pages = result ? Math.ceil(result.total / result.limit) : 0;
   return <>
     <header className="ha-heading">
-      <div><h1>{text('nav.hoursRequests')}</h1><p>{l(access.canReview ? 'intro' : access.canViewAll ? 'observerIntro' : 'ownIntro')} {l('fileRetention')}</p></div>
+      <div><h1>{text('nav.hoursRequests')}</h1><p>{l(direct ? 'directIntro' : access.canReview ? 'intro' : access.canViewAll ? 'observerIntro' : 'ownIntro')} {l('fileRetention')}</p></div>
       {access.canManage && <Link className="btn btn-ghost" to="?people=true">{t('Manage reviewers')}</Link>}
     </header>
-    {access.canSubmit && !access.hasReviewer && <p className="ha-note">{l('noReviewer')}</p>}
+    {!direct && access.canSubmit && !access.hasReviewer && <p className="ha-note">{l('noReviewer')}</p>}
     <section className="ha-panel" aria-label={l('inbox')}>
       <div className="ha-tabs" role="group" aria-label={l('status')}>
         {statuses.map(s => <button key={s} aria-pressed={s === status} onClick={() => change({ status: s })}>
@@ -244,7 +249,7 @@ function Inbox({ access, accountId, mine, query, setQuery }: {
         <input className="form-input" type="search" maxLength={100} value={query} placeholder={l('search')} aria-label={l('search')}
           onChange={e => { setQuery(e.target.value); if (page !== 1) change({ page: 1 }); }} />
         {access.canViewAll && <label><input type="checkbox" checked={mine}
-          onChange={e => change({ mine: e.target.checked, status: e.target.checked ? 'all' : 'pending' })} />{l('mine')}</label>}
+          onChange={e => change({ mine: e.target.checked, status: e.target.checked || direct ? 'all' : 'pending' })} />{l('mine')}</label>}
         <button className="btn btn-ghost" disabled={list.isFetching} onClick={() => void list.refetch()}>{t('Refresh')}</button>
       </div>
       {list.isError ? <LoadError retry={() => void list.refetch()} />
@@ -260,8 +265,8 @@ function Inbox({ access, accountId, mine, query, setQuery }: {
               <OriginalFile row={row}/></td>
             <td data-column={l('applicant')}>{row.requester.name}<small>{stamp(row.createdAt)}</small></td>
             <td data-column={l('dispatch')}>{timing(row)}</td>
-            <td data-column={l('decision')}>{row.reviewer?.name || (row.status === 'pending' ? l('until') : '—')}
-              {row.reviewedAt ? <small>{stamp(row.reviewedAt)}</small> : row.status === 'pending' && <small>{stamp(row.expiresAt)}</small>}</td>
+            <td data-column={l('decision')}>{row.status === 'direct' ? l('directReview') : row.reviewer?.name || (row.status === 'pending' ? l('until') : '—')}
+              {row.reviewedAt && row.status !== 'direct' ? <small>{stamp(row.reviewedAt)}</small> : row.status === 'pending' && <small>{stamp(row.expiresAt)}</small>}</td>
             <td><Badge row={row}/></td>
             <td><Link className={'btn ' + (canDecide(row) ? 'btn-primary' : 'btn-ghost')}
               to={detailLink(row.id)}>{l(canDecide(row) ? 'review' : 'open')}</Link></td>
@@ -408,7 +413,7 @@ function Detail({ id, accountId, access }: { id: string; accountId: string; acce
     refetchInterval: q => {
       const row = q.state.data;
       if (row?.status === 'pending') return 60_000;
-      if (row?.status !== 'approved' || !row.tasks.some(task => ['pending', 'in_progress', 'scheduled'].includes(task.status))) return false;
+      if ((row?.status !== 'approved' && row?.status !== 'direct') || !row.tasks.some(task => ['pending', 'in_progress', 'scheduled'].includes(task.status))) return false;
       const untilStart = row.scheduleAt ? Date.parse(row.scheduleAt) - Date.now() : 0;
       return Math.max(20_000, Math.min(untilStart, 2_000_000_000));
     },
@@ -432,7 +437,8 @@ function Detail({ id, accountId, access }: { id: string; accountId: string; acce
       <dl>
         <div><dt>{l('applicant')}</dt><dd><b>{row.requester.name}</b><small>{stamp(row.createdAt)}</small></dd></div>
         <div><dt>{l('dispatch')}</dt><dd>{timing(row)}</dd></div>
-        <div>{row.reviewer ? <><dt>{l('decision')}</dt><dd><b>{row.reviewer.name}</b>
+        <div>{row.status === 'direct' ? <><dt>{l('decision')}</dt><dd>{l('directReview')}</dd></> :
+          row.reviewer ? <><dt>{l('decision')}</dt><dd><b>{row.reviewer.name}</b>
           {row.reviewedAt && <small>{stamp(row.reviewedAt)}</small>}</dd></> :
           <><dt>{l('until')}</dt><dd>{stamp(row.expiresAt)}</dd></>}</div>
       </dl>

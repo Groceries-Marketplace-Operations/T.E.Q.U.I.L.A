@@ -10,6 +10,7 @@ import type { TaskType, TaskPriority, StepDefinition, FormField, ExecutionType, 
 import TaskPriorityBadge from '../../components/tasks/TaskPriorityBadge';
 import { downloadTaskTemplate } from '../../utils/downloadTaskTemplate';
 import WorkScheduleFields, { DEFAULT_WORK_SCHEDULE, workScheduleSummary } from './WorkScheduleFields';
+import SubmissionPolicyButton from './SubmissionPolicyButton';
 import './task-types.css';
 
 const PlusIcon = () => (
@@ -435,6 +436,7 @@ export default function TaskTypeDetail() {
             <button className="btn btn-ghost btn-sm" onClick={openEditTaskType}>
               <EditIcon /> {t('pages.taskTypeDetail.btnEdit')}
             </button>
+            <SubmissionPolicyButton task={tt}/>
             {canDelete && (
               <button
                 className="btn btn-ghost btn-sm"

@@ -5,11 +5,14 @@ import {
   DefaultValuePipe,
   Delete,
   Get,
+  Header,
   Param,
   ParseBoolPipe,
   ParseIntPipe,
+  ParseUUIDPipe,
   Patch,
   Post,
+  Put,
   Query,
   UploadedFile,
   UseGuards,
@@ -33,7 +36,7 @@ import { CreateTaskTypeDto } from './dto/create-task-type.dto';
 import { UpdateFormFieldDto } from './dto/update-form-field.dto';
 import { UpdateStepDto } from './dto/update-step.dto';
 import { UpdateTaskTypeDto } from './dto/update-task-type.dto';
-import { TaskTypesService } from './task-types.service';
+import { SubmissionPolicyInput, TaskTypesService } from './task-types.service';
 import { BUSINESS_HOURS_PERMISSION } from '../tasks/task-type-access';
 
 @Controller('task-types')
@@ -66,6 +69,24 @@ export class TaskTypesController {
   @Get('management-options')
   managementOptions(@CurrentUser() u: JwtUser) {
     return this.taskTypesService.managementOptions(u);
+  }
+
+  // Override the class-level management permission. Only super admins may see the roster.
+  @Get(':id/submission-policy')
+  @Header('Cache-Control', 'private, no-store')
+  @Permissions()
+  @Roles(AccountRole.super_admin)
+  getSubmissionPolicy(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtUser) {
+    return this.taskTypesService.getSubmissionPolicy(id, user);
+  }
+
+  @Put(':id/submission-policy')
+  @Header('Cache-Control', 'private, no-store')
+  @Permissions()
+  @Roles(AccountRole.super_admin)
+  saveSubmissionPolicy(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: JwtUser,
+    @Body() input: SubmissionPolicyInput) {
+    return this.taskTypesService.saveSubmissionPolicy(id, user, input);
   }
 
   // ── TaskType ──────────────────────────────────────────────────────────────

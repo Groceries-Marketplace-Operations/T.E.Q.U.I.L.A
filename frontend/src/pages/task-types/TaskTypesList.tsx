@@ -9,6 +9,7 @@ import { useT } from '../../i18n';
 import type { TaskType, TaskPriority, Section, Paginated } from '../../types';
 import TaskPriorityBadge from '../../components/tasks/TaskPriorityBadge';
 import WorkScheduleFields, { DEFAULT_WORK_SCHEDULE, workScheduleSummary } from './WorkScheduleFields';
+import SubmissionPolicyButton from './SubmissionPolicyButton';
 import './task-types.css';
 
 const PlusIcon = () => (
@@ -50,17 +51,12 @@ export default function TaskTypesList() {
     queryFn: () => taskTypesApi.managementOptions().then(r => r.data),
   });
   const sections = managementOptions?.sections ?? [];
-
-  useEffect(() => {
-    if (sections.length === 1) {
-      setForm(current => current.sectionId ? current : { ...current, sectionId: sections[0].id });
-    }
-  }, [sections]);
+  const sectionId = sections.length === 1 ? sections[0].id : form.sectionId;
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault(); setSaving(true); setErr('');
     try {
-      const res = await taskTypesApi.create(form);
+      const res = await taskTypesApi.create({ ...form, sectionId });
       qc.invalidateQueries({ queryKey: ['task-types'] });
       setOpen(false);
       nav(`/task-types/${res.data.id}`);
@@ -202,6 +198,7 @@ export default function TaskTypesList() {
                       >↓</button>
                     </>;
                   })()}
+                  <SubmissionPolicyButton task={tp}/>
                 </div>
               </div>
             ))}
@@ -234,7 +231,7 @@ export default function TaskTypesList() {
             </div>
             <div className="form-group">
               <label className="form-label">{t('pages.taskTypesList.sectionFormLabel')}</label>
-              <select className="form-select" value={form.sectionId} onChange={e => setForm(f => ({ ...f, sectionId: e.target.value }))} required disabled={sections.length === 1}>
+              <select className="form-select" value={sectionId} onChange={e => setForm(f => ({ ...f, sectionId: e.target.value }))} required disabled={sections.length === 1}>
                 <option value="">{t('pages.taskTypesList.sectionPlaceholder')}</option>
                 {sections.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
               </select>

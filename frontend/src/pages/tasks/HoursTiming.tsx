@@ -6,16 +6,16 @@ const zones=[...new Set([defaultZone,'America/Bogota','America/Costa_Rica','Amer
 
 type Props={
   now:number; value:When; onChange:(value:When)=>void; disabled:boolean;
-  scheduleAt:string|null; pending:boolean; errors:string[];
+  scheduleAt:string|null; pending:boolean; errors:string[]; approvalRequired?:boolean; simulation?:boolean;
 };
-export function HoursTiming({now,value,onChange,disabled,scheduleAt,pending,errors}:Props){
+export function HoursTiming({now,value,onChange,disabled,scheduleAt,pending,errors,approvalRequired=true,simulation=false}:Props){
   const {t,locale,lang}=useHoursUi();
   const change=(patch:Partial<When>)=>onChange({...value,...patch});
   const today=wallClock(now,value.zone).date;
   return <fieldset className="hp-timing" disabled={disabled}>
-    <legend>{t('When should Tequila apply these hours?')}</legend>
+    <legend>{t(simulation?'When should Tequila run this simulation?':'When should Tequila apply these hours?')}</legend>
     <div className="hp-when">
-      <label><input type="radio" name="hours-when" checked={!value.later} onChange={()=>change({later:false})}/> {t('After approval')}</label>
+      <label><input type="radio" name="hours-when" checked={!value.later} onChange={()=>change({later:false})}/> {t(approvalRequired?'After approval':'On confirmation')}</label>
       <label><input type="radio" name="hours-when" checked={value.later} onChange={()=>change({later:true})}/> {t('Schedule for later')}</label>
     </div>
     {value.later&&<>

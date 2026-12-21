@@ -8,6 +8,6 @@ export function useHoursApprovalAccess(pollInbox = false) {
     queryKey: ['hours-approval-access', account?.id],
     queryFn: () => hoursApprovalsApi.access(),
     enabled: !!account?.id,
-    refetchInterval: q => pollInbox && q.state.data?.canViewAll ? 60_000 : false,
+    refetchInterval: q => !pollInbox || q.state.data?.canViewAll ? 60_000 : false,
   });
 }

@@ -375,7 +375,7 @@ test('weekly and single-brand special hours preserve the original only after a v
       const task={active:true,formFields:[{id:'field',tipo:'file'}],stepDefinitions:[{handler:{name}}]};
       const saved: Buffer[]=[];
       const validation=new TaskValidationService(
-        {taskType:{findUnique:async()=>task}} as never,{} as never,{can:async()=>true} as never,
+        {taskSubmissionPolicy:{findMany:async()=>[]},taskType:{findUnique:async()=>task}} as never,{} as never,{can:async()=>true} as never,
         {save:async(_type:string,_user:unknown,kind:string,_name:string,data:Buffer)=>{
           assert.equal(kind,weekly?'Weekly':'Single brand');saved.push(data);
         }} as never);

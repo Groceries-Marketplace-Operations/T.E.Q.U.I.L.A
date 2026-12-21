@@ -276,7 +276,7 @@ export class SpecialHoursService implements OnModuleInit, OnModuleDestroy {
   }
 
   // Record the decision and link every task in the same transaction as creation.
-  async dispatchApproved(
+  async dispatchValidated(
     plan: Awaited<ReturnType<SpecialHoursService['prepare']>>,
     user: JwtUser,
     requestId: string,

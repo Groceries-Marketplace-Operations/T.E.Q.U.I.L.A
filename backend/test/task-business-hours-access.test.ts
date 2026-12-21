@@ -43,7 +43,9 @@ function harness(keys: string[], sectionIds = ['catalog']) {
   const permissions = { can: async (_user: JwtUser, required: string[]) => required.some(key => grants.has(key)) };
   const sections = { accessibleSectionIds: async () => sectionIds };
   const queries: Prisma.TaskTypeFindManyArgs[] = [];
-  const db = { taskType: {
+  const policies: Array<{taskTypeId:string;sectionIds:string[];accountIds:string[]}> = [];
+  const active={ ...user };
+  const db = { account:{findFirst:async()=>active},taskSubmissionPolicy: {findMany:async()=>policies}, taskType: {
     findUnique: async ({ where }: Prisma.TaskTypeFindUniqueArgs) => rows.find(type => where.id === type.id),
     findMany: async (args: Prisma.TaskTypeFindManyArgs) => {
       queries.push(args);
@@ -64,7 +66,7 @@ function harness(keys: string[], sectionIds = ['catalog']) {
   const catalog = new TaskTypesService(db as never, sections as never, permissions as never);
   const validation = new TaskValidationService(db as never, sections as never, permissions as never, {} as never);
   const hours = new SpecialHoursController({} as never, {} as never, validation, { brands: async () => [] } as never, {} as never);
-  return { grants, catalog, validation, hours, queries };
+  return { grants, catalog, validation, hours, queries, policies, active };
 }
 
 test('the direct grant reaches the hours and catalog endpoints only', () => {
@@ -129,4 +131,37 @@ test('section and all-section creators retain existing grants without adding the
   assert.deepEqual(await hours.brands('pilot', user), []);
   assert.equal((await validation.assertTaskTypeAccess('weekly', user)).id, 'weekly');
   assert.deepEqual(await harness(['tasks.create'], ['operations']).hours.brands('pilot', user), []);
+});
+
+test('restricted submissions exclude all three hours paths even with all-section and pilot grants', async () => {
+  const { catalog,validation,hours,policies,queries,active }=harness(['tasks.create','tasks.create_all_sections',BUSINESS_HOURS_PERMISSION]);
+  const restricted=['pilot','weekly','dates'];
+  for(const taskTypeId of restricted) policies.push({taskTypeId,sectionIds:['operations'],accountIds:[]});
+  for(const forCreation of [true,false]) {
+    await catalog.findCatalog(user,{forCreation});
+    assert.deepEqual(queries.at(-1)?.where?.id,{notIn:restricted});
+    for(const id of restricted) {
+      await assert.rejects(catalog.findCatalogItem(id,user,forCreation),ForbiddenException);
+      await assert.rejects(validation.assertTaskTypeAccess(id,user),ForbiddenException);
+    }
+  }
+  await assert.rejects(hours.brands('pilot', {...user,roles:[AccountRole.super_admin],sectionId:'operations'}),ForbiddenException);
+  assert.equal((await validation.assertTaskTypeAccess('local',user)).id,'local');
+  active.sectionId='operations';
+  for(const id of restricted)assert.equal((await validation.assertTaskTypeAccess(id,user)).id,id);
+  active.sectionId=null;
+  active.roles=[AccountRole.super_admin];
+  for(const id of restricted)assert.equal((await validation.assertTaskTypeAccess(id,user)).id,id);
+});
+
+test('a selected person can create the one restricted type without access to the surrounding section', async()=>{
+  const {catalog,validation,policies,grants,queries}=harness(['tasks.create']);
+  policies.push({taskTypeId:'weekly',sectionIds:[],accountIds:[user.id]});
+  assert.equal((await validation.assertTaskTypeAccess('weekly',user)).id,'weekly');
+  await catalog.findCatalog(user,{forCreation:true});
+  assert.deepEqual(queries.at(-1)?.where?.OR,[{sectionId:{in:['catalog']}},{id:{in:['weekly']}}]);
+  await assert.rejects(validation.assertTaskTypeAccess('dates',user),ForbiddenException);
+  grants.delete('tasks.create');
+  grants.add('tasks.view');
+  await assert.rejects(validation.assertTaskTypeAccess('weekly',user),ForbiddenException);
 });
