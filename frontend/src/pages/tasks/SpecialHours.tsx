@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { useAuth } from '../../auth/AuthContext';
-import { hasPermission } from '../../auth/permissions';
+import { Link, useNavigate } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
+import { useHoursApprovalAccess } from './useHoursApprovalAccess';
 import client from '../../api/client';
 import { hoursGuide } from './hours-guide';
 import { useHoursUi } from './hours-ui';
@@ -9,7 +9,7 @@ import { HoursDetails, type Group } from './HoursDetails';
 import { HoursCalendar } from './HoursCalendar';
 import { HoursTemplatePicker } from './HoursTemplatePicker';
 import { HoursTiming } from './HoursTiming';
-import { describeTiming, executionTime, initialTiming, type When } from './hours-time';
+import { executionTime, initialTiming, type When } from './hours-time';
 import './special-hours.css';
 
 import './hours-workspace.css';
@@ -21,8 +21,8 @@ type Preview = {
   reviewId:string|null; simulation:boolean; scheduleAt:string|null; timeZone:string|null;
   confirmation:string|null; live:boolean; merchant:boolean;
 };
-type Result = Pick<Preview,'simulation'|'scheduleAt'|'timeZone'> & {tasks:Created[]};
-type Created = {scheduled:boolean; weekly:boolean; id:string; brand:string; blocked:boolean; activationFailed:boolean};
+type Result = {approval: {id:string; status:'pending'; createdAt:string}; simulation:boolean; tasks:[]};
+const approvalInbox = '/tasks/hours-approvals';
 const PAGE = 40;
 async function message(error: unknown) {
   const data = (error as {response?:{data?: Blob | {message?: string | string[]}}}).response?.data;
@@ -108,7 +108,7 @@ function BrandExamples({base}:{base:string}) {
       {!files && !error && <p>{t('Loading examples…')}</p>}
       {files?.length===0 && <p>{t('No examples are available for the brands you can access.')}</p>}
       {!!files?.length && <>
-        <p>{t('Hours contains real schedules for three stores, retrieved from DiDi on December 15, 2026. Upload to preview. Confirm only if you intend to replace the schedules.')}</p>
+        <p>{t('Hours contains real schedules for three stores, retrieved from DiDi on December 15, 2026. Upload to preview. Only submit if you intend to replace the schedules.')}</p>
         <div className="hours-example-links">
           {files.map(item=><button type="button" key={item.key} className="btn btn-ghost"
             aria-label={t('Download example for {brand}',{brand:item.label})} disabled={!!busy} onClick={()=>download(item)}>
@@ -263,9 +263,11 @@ function Impact({groups}:{groups:Group[]}) {
 }
 
 export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
-  const {t,locale,lang}=useHoursUi();
-  const {account}=useAuth();
-  const canViewTasks=hasPermission(account,'tasks.view');
+  const {t,lang}=useHoursUi();
+  const navigate=useNavigate();
+  const queryClient=useQueryClient();
+  const access=useHoursApprovalAccess();
+  const canRequest=access.isSuccess && access.data.canSubmit && access.data.hasReviewer;
   const examples=hoursGuide(lang);
   const base='/tasks/special-hours/'+taskTypeId;
   const picker=useRef<HTMLInputElement>(null);
@@ -274,7 +276,6 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
   const [file,setFile] = useState<File>();
   const [original,setOriginal] = useState<Preview>();
   const [consent,setConsent] = useState(false);
-  const [created,setCreated] = useState<Result>();
   const [when,setWhen]=useState(initialTiming);
   const [timed,setTimed]=useState<Preview>();
   const [timingError,setTimingError]=useState('');
@@ -290,12 +291,12 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
       !validTime?[t('Choose a future date and time.')]:timingError?[t(timingError)]:[]),
     ...(timed?.issues??[]).map(i=>(i.cell==='Schedule'?'':i.cell+' · ')+t(i.message)),
   ]:[];
-  const allowed=active?.confirmation&&(active.live||active.simulation)&&!active.errors&&
+  const allowed=canRequest && active?.reviewId && active.confirmation && (active.live||active.simulation)&&!active.errors&&
     (!when.later||(validTime&&active.scheduleAt===instant&&active.timeZone===when.zone));
 
-  useEffect(()=>{if(original||created)anchor.current?.scrollIntoView({block:'start'});},[original,created]);
+  useEffect(()=>{if(original)anchor.current?.scrollIntoView({block:'start'});},[original]);
   useEffect(()=>{
-    if(!instant||!original?.reviewId||created)return;
+    if(!instant||!original?.reviewId)return;
     const ctrl=new AbortController();
     const expiredTimer=setInterval(()=>{
       if(Date.parse(instant)<=Date.now()){setNow(Date.now());setConsent(false);clearInterval(expiredTimer);}
@@ -312,13 +313,13 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
       }
     },400);
     return ()=>{clearTimeout(timer);clearInterval(expiredTimer);ctrl.abort();};
-  },[base,original,instant,when.zone,created]);
+  },[base,original,instant,when.zone]);
 
   function changeTime(next:When) {
     setConsent(false);setWhen(next);setTimed(undefined);setNow(Date.now());setTimingError('');setError('');
   }
   function clear(){
-    changeTime(initialTiming);setCreated(undefined);setOriginal(undefined);setFile(undefined);
+    changeTime(initialTiming);setOriginal(undefined);setFile(undefined);
   }
   async function download(body:unknown) {
     if (busy) return;
@@ -342,14 +343,29 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
   }
 
   async function submit() {
-    if (busy || !file || !consent || !allowed || !active?.confirmation) return;
+    if (busy || !file || !consent || !allowed || !active?.confirmation || !active.reviewId) return;
     if (when.later && (!instant||Date.parse(instant)<=Date.now())) {changeTime(when);return;}
     setBusy('confirm');setError('');
     try {
       const form = new FormData();form.append('file',file);form.append('confirmation',active.confirmation);
+      form.append('reviewId',active.reviewId);
       if(when.later&&instant){form.append('scheduleAt',instant);form.append('timeZone',when.zone);}
-      setCreated((await client.post<Result>(base+'/confirm',form)).data);
-    } catch(e) {setError(await message(e));setConsent(false);} finally {setBusy('');}
+      const {data}=await client.post<Result>(base+'/confirm',form);
+      void queryClient.invalidateQueries({queryKey:['hours-approvals']});
+      void queryClient.invalidateQueries({queryKey:['hours-approval-access']});
+      if (!data.approval?.id) {
+        setConsent(false);
+        setError('Check My requests before submitting again.');
+        return;
+      }
+      navigate(approvalInbox+'?request='+encodeURIComponent(data.approval.id));
+    } catch(e) {
+      const reason=await message(e);
+      setError(reason==='Network Error' || /^timeout of \d+ms exceeded$/i.test(reason)
+        ? 'Check My requests before submitting again.' : reason);
+      setConsent(false);
+      void access.refetch();
+    } finally {setBusy('');}
   }
 
   return <div className="hours-panel">
@@ -358,74 +374,79 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
         <h1>{t('🧪 Business Hours Update')}</h1>
         <p>{t('Use the same Excel file for every brand and store. You can share it directly with merchants.')}</p>
       </div>
+      <Link to={approvalInbox+'?mine=true'} className="btn btn-ghost">{t('My requests')}</Link>
     </header>
-    {created ? <section ref={anchor} className="card hp-anchor" aria-live="polite">
-      <h2>{created.scheduleAt?t('Update scheduled'):t('Tasks by brand')}</h2>
-      {created.scheduleAt&&created.timeZone&&<p><b>{describeTiming(created.scheduleAt,created.timeZone,locale)}</b></p>}
-      {created.simulation&&<p className="hp-sim">{t('Local simulation. Nothing will be sent to DiDi.')}</p>}
-      {canViewTasks && <p>{t('Open a task to review the results for each store.')}</p>}
-      {created.tasks.map(task=><div className="hours-link" key={task.id}>
-        {canViewTasks
-          ? <Link to={'/tasks/'+task.id}>{task.brand} · {task.weekly?t('Permanent hours'):t('Special dates')}</Link>
-          : <span>{task.brand} · {task.weekly?t('Permanent hours'):t('Special dates')} · {task.id}</span>}
-        <span>{task.activationFailed ? t('Check task activation') : task.blocked ? t('Awaiting brand activation') : task.scheduled?t('Scheduled'):canViewTasks?t('View task'):null}</span>
-      </div>)}
-      <button type="button" className="btn btn-ghost hp-again" onClick={clear}>{t('New upload')}</button>
-    </section> : <>
-      <div className="hp-top">
-        <HoursTemplatePicker base={base} busy={!!busy} downloading={busy==='download'} download={download}/>
-        <section className="card hours-upload">
-          <h2><span>2</span>{t('Upload and check')}</h2>
-          <p>{t('Fill in the Hours sheet. Use weekdays for permanent hours or enter dates for special hours.')}</p>
-        <input ref={picker} type="file" hidden accept=".xlsx" onChange={e=>{const selected=e.target.files?.[0];e.target.value='';if(selected)void review(selected);}}/>
-        <button type="button" className="hours-drop" disabled={!!busy} onClick={()=>picker.current?.click()}
-          onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(e.dataTransfer.files[0])void review(e.dataTransfer.files[0]);}}>
-          <svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
-          <strong>{busy==='review'?t('Checking stores and hours…'):file?.name || t('Upload completed Excel or drop it here')}</strong>
-          <small>{file?t('Choose a different file'):t('Excel .xlsx · Up to 5 MB')}</small>
-        </button>
-        <p className="hours-preview-note">{t('Review the calendar before confirming. You can apply the file now or schedule it for later.')}</p>
+    <div className="hours-notice hp-approval" role="status">
+      <strong>{t('Approval required')}</strong>
+      {access.isPending ? t('Checking reviewer availability…') : access.isError ?
+        t('Could not check approval access. Try again before submitting.')
+        : !access.data.canSubmit ? t('Ask a super administrator for access to submit hours requests.')
+        : !access.data.hasReviewer ? t('You can check your Excel file. A super administrator must assign a reviewer other than you before you can submit it.')
+        : t('Another authorized person must approve your request before Tequila creates any tasks.')}
+      {access.data?.canManage && !access.data.hasReviewer &&
+        <Link to={approvalInbox+'?people=true'}>{t('Manage reviewers')}</Link>}
+      {!canRequest && !access.isPending && <button type="button" className="hp-text" disabled={access.isFetching}
+        onClick={()=>void access.refetch()}>{t('Refresh')}</button>}
+    </div>
+    <div className="hp-top">
+      <HoursTemplatePicker base={base} busy={!!busy} downloading={busy==='download'} download={download}/>
+      <section className="card hours-upload">
+        <h2><span>2</span>{t('Upload and check')}</h2>
+        <p>{t('Fill in the Hours sheet. Use weekdays for permanent hours or enter dates for special hours.')}</p>
+      <input ref={picker} type="file" hidden accept=".xlsx" onChange={e=>{const selected=e.target.files?.[0];e.target.value='';if(selected)void review(selected);}}/>
+      <button type="button" className="hours-drop" disabled={!!busy} onClick={()=>picker.current?.click()}
+        onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(e.dataTransfer.files[0])void review(e.dataTransfer.files[0]);}}>
+        <svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+        <strong>{busy==='review'?t('Checking stores and hours…'):file?.name || t('Upload completed Excel or drop it here')}</strong>
+        <small>{file?t('Choose a different file'):t('Excel .xlsx · Up to 5 MB')}</small>
+      </button>
+      <p className="hours-preview-note">{t('Check the calendar and choose when the approved hours should take effect.')}</p>
 
-          <BrandExamples key={taskTypeId} base={base}/>
-          <HoursGuides key={taskTypeId+"-guides"} taskTypeId={taskTypeId}/>
-        </section>
+        <BrandExamples key={taskTypeId} base={base}/>
+        <HoursGuides key={taskTypeId+"-guides"} taskTypeId={taskTypeId}/>
+      </section>
+    </div>
+    {error&&!original && <div className="error-banner" role="alert">{t(error)}</div>}
+    {original && preview && <section ref={anchor} className="card hours-review hp-anchor">
+      <div className="hp-between"><h2><span>3</span>{t('Review changes')}</h2>
+        <button type="button" className="hp-text" disabled={!!busy} onClick={()=>picker.current?.click()}>{t('Choose a different file')}</button>
       </div>
-      {error&&!original && <div className="error-banner" role="alert">{t(error)}</div>}
-      {original && preview && <section ref={anchor} className="card hours-review hp-anchor">
-        <div className="hp-between"><h2><span>3</span>{t('Review changes')}</h2>
-          <button type="button" className="hp-text" disabled={!!busy} onClick={()=>picker.current?.click()}>{t('Choose a different file')}</button>
-        </div>
-        {original.simulation&&<p className="hp-sim">{t('Local simulation. Nothing will be sent to DiDi.')}</p>}
-        {preview.ignored>0 && <p>{t(preview.ignored===1?'Skipped {n} row without changes.':'Skipped {n} rows without changes.',{n:preview.ignored})}</p>}
-        {!!preview.skippedShops?.length && <SkippedShops rows={preview.skippedShops} empty={!preview.errors && !preview.groups.length}/>}
-      {original.errors>0 && <div className="hours-errors" role="alert">
-        <strong>{t(original.errors===1?'Fix {n} error and upload the corrected workbook.':'Fix {n} errors and upload the corrected workbook.',{n:original.errors})}</strong>
-        {original.issues.map((issue,i)=><div key={i}><b>{issue.cell}</b> {t(issue.message)}</div>)}
-        {original.errors>original.issues.length && <div>{t('Showing the first {n} errors.',{n:original.issues.length})}</div>}
-      </div>}
+      {original.simulation&&<p className="hp-sim">{t('Local simulation. Nothing will be sent to DiDi.')}</p>}
+      {preview.ignored>0 && <p>{t(preview.ignored===1?'Skipped {n} row without changes.':'Skipped {n} rows without changes.',{n:preview.ignored})}</p>}
+      {!!preview.skippedShops?.length && <SkippedShops rows={preview.skippedShops} empty={!preview.errors && !preview.groups.length}/>}
+    {original.errors>0 && <div className="hours-errors" role="alert">
+      <strong>{t(original.errors===1?'Fix {n} error and upload the corrected workbook.':'Fix {n} errors and upload the corrected workbook.',{n:original.errors})}</strong>
+      {original.issues.map((issue,i)=><div key={i}><b>{issue.cell}</b> {t(issue.message)}</div>)}
+      {original.errors>original.issues.length && <div>{t('Showing the first {n} errors.',{n:original.issues.length})}</div>}
+    </div>}
 
-        {hasRows&&<>
-          <Impact groups={preview.groups}/>
-          <aside className="hours-notice hp-warning" role="note">
-            <strong>{t('Updating existing hours')}</strong> {examples.notice}
-          </aside>
-          <HoursTiming now={now} value={when} onChange={changeTime} disabled={!!busy} scheduleAt={instant}
-            pending={validTime&&!timed&&!timingError} errors={timeIssues}/>
-          {original.live&&when.later&&<p className="hours-notice">{t('Tequila checks scheduled updates every 5 minutes. A request for 09:02 can start at 09:05.')}</p>}
-          <HoursCalendar groups={preview.groups} effectiveFrom={when.later&&validTime?when.date:undefined}/>
-          <HoursDetails preview={preview}/>
-          <div className="hours-confirm">
-            {original.live||original.simulation ? <>
-              <label><input type="checkbox" checked={consent} disabled={!!busy||!allowed} onChange={e=>setConsent(e.target.checked)}/> {t('I confirm all replacements, including closures and rows hidden by filters.')}</label>
-              <button type="button" className="btn btn-primary" disabled={!!busy || !consent || !allowed} onClick={submit}>
-                {busy==='confirm'?t('Creating tasks…'):original.simulation?t(when.later?'Schedule simulation':'Run simulation'):t(when.later?'Schedule update':'Create tasks and send to DiDi')}
-              </button>
-            </> : <strong>{t('Preview only. No tasks will be created or changes sent to DiDi.')}</strong>}
-          </div>
-        </>}
-        {error && <div className="error-banner" role="alert">{t(error)}</div>}
-      </section>}
-    </>}
+      {hasRows&&<>
+        <Impact groups={preview.groups}/>
+        <aside className="hours-notice hp-warning" role="note">
+          <strong>{t('Updating existing hours')}</strong> {examples.notice}
+        </aside>
+        <HoursTiming now={now} value={when} onChange={changeTime} disabled={!!busy} scheduleAt={instant}
+          pending={validTime&&!timed&&!timingError} errors={timeIssues}/>
+        {original.live&&when.later&&<p className="hours-notice">{t('Tequila checks scheduled updates every 5 minutes. A request for 09:02 can start at 09:05.')}</p>}
+        <HoursCalendar groups={preview.groups} effectiveFrom={when.later&&validTime?when.date:undefined}/>
+        <HoursDetails preview={preview}/>
+        <div className="hours-confirm">
+          {original.live||original.simulation ? <>
+            <div className="hp-review-deadline">
+              <strong>{t('Approval deadline')}</strong>
+              <p>{!canRequest ? t('Check reviewer access at the top of this page before submitting.') : when.later
+                ? t('Approval must arrive within 24 hours of the preview and before the scheduled time. Otherwise the request expires.')
+                : t('The reviewer has 24 hours from the preview. After approval, Tequila starts processing the changes.')}</p>
+            </div>
+            <label><input type="checkbox" checked={consent} disabled={!!busy||!allowed} onChange={e=>setConsent(e.target.checked)}/> {t('I checked all changes, including closures and rows hidden by filters.')}</label>
+            <button type="button" className="btn btn-primary" disabled={!!busy || !consent || !allowed} onClick={submit}>
+              {busy==='confirm'?t('Submitting…'):t('Send for approval')}
+            </button>
+          </> : <strong>{t('Preview only. No tasks will be created or changes sent to DiDi.')}</strong>}
+        </div>
+      </>}
+      {error && <div className="error-banner" role="alert">{t(error)}</div>}
+    </section>}
     <HoursNotice key={taskTypeId} taskTypeId={taskTypeId} revision={original}/>
     <details className="hours-reference">
       <summary>{t('Examples and common errors')}</summary>

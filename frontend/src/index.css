@@ -261,6 +261,11 @@ option { color: var(--text-primary); background: var(--surface-raised); }
   cursor: pointer; transition: background 0.1s, color 0.1s;
   text-decoration: none; user-select: none;
 }
+.nav-item .hours-requests-count {
+  margin-left: auto; flex-shrink: 0; min-width: 20px; padding: 2px 6px;
+  color: #321600; background: #ffb67e; font-size: 11px; font-weight: 700;
+  border-radius: 12px; text-align: center; font-variant-numeric: tabular-nums;
+}
 .nav-item svg { width: 15px; height: 15px; flex-shrink: 0; }
 .nav-item:hover { background: var(--sidebar-hover); color: #fff; text-decoration: none; }
 .nav-item.active { background: var(--sidebar-active); color: #FF9A52; font-weight: 600; }

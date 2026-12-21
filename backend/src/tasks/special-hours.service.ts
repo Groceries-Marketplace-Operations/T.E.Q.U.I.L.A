@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { ShopStatus, TaskStatus } from '@prisma/client';
+import { Prisma, ShopStatus, TaskStatus } from '@prisma/client';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -10,7 +10,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { TaskEngineService } from './task-engine.service';
 import { TaskValidationService } from './task-validation.service';
 import { TasksService } from './tasks.service';
-import { groupHours, HoursBrand, resolveBrands, ScheduleTarget } from './special-hours';
+import { groupHours, HoursBrand, resolveBrands, ScheduleTarget, todayInMexico } from './special-hours';
 import { groupWeekly } from './weekly-hours';
 import { BUSINESS_HOURS_HANDLER, parseBusinessHours, ScheduleRows } from './business-hours';
 import { HoursSchedule, localHoursSimulation, readHoursSchedule, SIMULATED_HOURS_PREFIX } from './business-hours-schedule';
@@ -93,7 +93,7 @@ export class SpecialHoursService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async context(taskTypeId: string, user: JwtUser) {
+  async context(taskTypeId: string, user: JwtUser) {
     const type = await this.validation.assertTaskTypeAccess(taskTypeId, user);
     const step = type.stepDefinitions[0];
     const brandField = type.formFields.find(f => f.tipo === 'select_brand');
@@ -145,11 +145,11 @@ export class SpecialHoursService implements OnModuleInit, OnModuleDestroy {
     return formatHoursExample(Buffer.from(data.content,'base64'));
   }
 
-  private async prepare(taskTypeId:string,user:JwtUser,file:Express.Multer.File,options:HoursSchedule) {
+  async prepare(taskTypeId:string,user:JwtUser,file:Express.Multer.File,options:HoursSchedule,asOf?:Date) {
     const entry=await this.context(taskTypeId,user);
     if (!file?.buffer || !/\.xlsx$/i.test(file.originalname)) throw new BadRequestException('Upload an Excel workbook with the .xlsx extension.');
-    const {parts,issues,ignored,merchant}=await parseBusinessHours(file.buffer);
-    const {scheduleAt,timeZone,firstDate,issues:scheduleIssues}=readHoursSchedule(options,Date.now(),this.simulation);
+    const {parts,issues,ignored,merchant}=await parseBusinessHours(file.buffer,todayInMexico(asOf));
+    const {scheduleAt,timeZone,firstDate,issues:scheduleIssues}=readHoursSchedule(options,asOf?.getTime() ?? Date.now(),this.simulation);
     issues.unshift(...scheduleIssues);
     const plans=[];
     const skippedShops:{cell:string;shopId:string}[]=[];
@@ -237,6 +237,17 @@ export class SpecialHoursService implements OnModuleInit, OnModuleDestroy {
       .update('business-hours/v3/' + nonce + '/' + fingerprint).digest('hex');
   }
 
+  previewGroups(plan: Awaited<ReturnType<SpecialHoursService['prepare']>>) {
+    const groups=plan.plans.flatMap(p=>p.groups.map(g=>({...g,weekly:p.weekly})));
+    return groups.map(({brand,shops,weekly})=>({
+        weekly,brand:brand.brandName, brandId:brand.brandId, country:brand.country,
+        shops:shops.map(shop=>({
+          name:shop.name, shopId:shop.shopId,
+          ...('week' in shop?{week:shop.week,periods:[]}:{periods:shop.periods}),
+        })),
+      }));
+  }
+
   async preview(taskTypeId: string, user: JwtUser, file: Express.Multer.File, options: HoursSchedule = {}) {
     const plan = await this.prepare(taskTypeId,user,file,options);
     const groups=plan.plans.flatMap(p=>p.groups.map(g=>({...g,weekly:p.weekly})));
@@ -246,17 +257,11 @@ export class SpecialHoursService implements OnModuleInit, OnModuleDestroy {
       simulation:plan.simulation, scheduleAt:plan.scheduleAt, timeZone:plan.timeZone,
       merchant:plan.merchant, ignored:plan.ignored, skippedShops:plan.skippedShops, errors:plan.issues.length, issues:plan.issues.slice(0,100),
       confirmation: !plan.issues.length && groups.length && (plan.live || plan.simulation) ? nonce + '.' + this.sign(plan.fingerprint, nonce) : null,
-      groups:groups.map(({brand,shops,weekly})=>({
-        weekly,brand:brand.brandName, brandId:brand.brandId, country:brand.country,
-        shops:shops.map(shop=>({
-          name:shop.name, shopId:shop.shopId,
-          ...('week' in shop?{week:shop.week,periods:[]}:{periods:shop.periods}),
-        })),
-      })),
+      groups:this.previewGroups(plan),
     };
   }
 
-  async confirm(taskTypeId: string, user: JwtUser, file: Express.Multer.File, confirmation: string, options: HoursSchedule = {}) {
+  async validateSubmission(taskTypeId: string, user: JwtUser, file: Express.Multer.File, confirmation: string, options: HoursSchedule = {}) {
     if (!this.simulation && this.config.get('BULK_SPECIAL_HOURS_LIVE')!=='true' && this.config.get('BULK_PERMANENT_HOURS_LIVE')!=='true') {
       throw new ForbiddenException('Preview only. No changes were sent to DiDi.');
     }
@@ -265,11 +270,22 @@ export class SpecialHoursService implements OnModuleInit, OnModuleDestroy {
     const age = Date.now() - Number(nonce.slice(0,13));
     if (age < 0 || age > 15*60_000) throw expired();
     const plan = await this.prepare(taskTypeId,user,file,options);
-    const { simulation, scheduleAt, timeZone } = plan;
-    if ((!plan.live && !simulation) || plan.issues.length || !plan.plans.length || signature !== this.sign(plan.fingerprint,nonce)) throw expired();
+    if ((!plan.live && !plan.simulation) || plan.issues.length || !plan.plans.length || signature !== this.sign(plan.fingerprint,nonce)) throw expired();
 
+    return { plan, signature };
+  }
+
+  // Record the decision and link every task in the same transaction as creation.
+  async dispatchApproved(
+    plan: Awaited<ReturnType<SpecialHoursService['prepare']>>,
+    user: JwtUser,
+    requestId: string,
+    record: (tx: Prisma.TransactionClient, tasks: Array<{id:string;brand:string;weekly:boolean}>) => Promise<void>,
+  ) {
+    const { simulation, scheduleAt, timeZone } = plan;
+    if ((!plan.live && !simulation) || plan.issues.length || !plan.plans.length || !record) throw expired();
     const jobs=plan.plans.flatMap(context=>context.groups.map(group=>{
-      const id=taskUuid(signature,context.taskTypeId+':'+(context.weekly?'weekly':'special')+':'+group.brand.id);
+      const id=taskUuid(requestId,context.taskTypeId+':'+(context.weekly?'weekly':'special')+':'+group.brand.id);
       return {id,group,context,filename:(simulation?SIMULATED_HOURS_PREFIX:'horarios-')+id+'.enc'};
     }));
     const prior = await this.prisma.task.count({where:{id:{in:jobs.map(j=>j.id)},createdById:user.id}});
@@ -309,6 +325,7 @@ export class SpecialHoursService implements OnModuleInit, OnModuleDestroy {
           },user.id,group.brand.id,group.shops.map(s=>s.id),id);
           results.push({id:created.id,weekly:context.weekly,brand:group.brand.brandName, scheduled:!!scheduleAt, blocked:onboarding.blockedByBrand});
         }
+        await record(tx,results);
         return results;
       }, {timeout:30000});
     } catch (error) {

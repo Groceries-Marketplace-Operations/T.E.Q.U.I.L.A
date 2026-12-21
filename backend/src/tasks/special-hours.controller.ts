@@ -1,3 +1,4 @@
+import { HoursApprovalService } from './hours-approval.service';
 import { BadRequestException, Body, Controller, Get, NotFoundException, Param, ParseUUIDPipe, Post, Query, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { readFile } from 'node:fs/promises';
@@ -17,14 +18,15 @@ import { TaskValidationService } from './task-validation.service';
 import { HoursCatalogService } from './hours-catalog.service';
 import { SpecialHoursService } from './special-hours.service';
 
-const upload = FileInterceptor('file', {storage:memoryStorage(), limits:{fileSize:HOURS_FILE_LIMIT, files:1, fields:3, fieldSize:512}});
+const upload = FileInterceptor('file', {storage:memoryStorage(), limits:{fileSize:HOURS_FILE_LIMIT, files:1, fields:4, fieldSize:512}});
 
 @Controller('tasks/special-hours/:taskTypeId')
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Permissions('tasks.create', BUSINESS_HOURS_PERMISSION)
 export class SpecialHoursController {
   constructor(private readonly hours: SpecialHoursService, private readonly reviews: HoursReviewService,
-    private readonly validation: TaskValidationService, private readonly catalog: HoursCatalogService) {}
+    private readonly validation: TaskValidationService, private readonly catalog: HoursCatalogService,
+    private readonly approvals: HoursApprovalService) {}
 
   private async checkScheduleAccess(type:string,user:JwtUser) {
     const task = await this.validation.assertTaskTypeAccess(type,user);
@@ -138,8 +140,8 @@ export class SpecialHoursController {
   @Post('confirm')
   @UseInterceptors(upload)
   confirm(@Param('taskTypeId',ParseUUIDPipe) type: string, @CurrentUser() user: JwtUser,
-    @UploadedFile() file: Express.Multer.File, @Body('confirmation') confirmation: string,
+    @UploadedFile() file: Express.Multer.File, @Body('confirmation') confirmation: string, @Body('reviewId') reviewId: string,
     @Body('scheduleAt') scheduleAt?:string, @Body('timeZone') timeZone?:string) {
-    return this.hours.confirm(type,user,file,confirmation,{scheduleAt,timeZone});
+    return this.approvals.submit(type,user,file,confirmation,reviewId,{scheduleAt,timeZone});
   }
 }

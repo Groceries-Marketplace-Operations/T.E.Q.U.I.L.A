@@ -1,3 +1,5 @@
+import { HoursApprovalController } from './hours-approval.controller';
+import { HoursApprovalService } from './hours-approval.service';
 import { Module } from '@nestjs/common';
 import { WebhooksModule } from '../webhooks/webhooks.module';
 import { TaskEngineService } from './task-engine.service';
@@ -13,8 +15,8 @@ import { StoreOnboardingModule } from '../store-onboarding/store-onboarding.modu
 
 @Module({
   imports: [WebhooksModule, SectionsModule, StoreOnboardingModule],
-  controllers: [TasksController, SpecialHoursController],
-  providers: [TasksService, TaskEngineService, TaskValidationService, SpecialHoursService, HoursReviewService, HoursCatalogService],
+  controllers: [TasksController, SpecialHoursController, HoursApprovalController],
+  providers: [HoursApprovalService, TasksService, TaskEngineService, TaskValidationService, SpecialHoursService, HoursReviewService, HoursCatalogService],
   exports: [TaskEngineService],
 })
 export class TasksModule {}

@@ -2,13 +2,15 @@ import { Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, S
 import { ConfigService } from '@nestjs/config';
 import { AccountRole } from '@prisma/client';
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { JwtUser } from '../auth/types/jwt-user.interface';
 import { decrypt, encrypt } from '../common/crypto.util';
 
 const TTL = 24 * 60 * 60 * 1000;
 const archiveId = /^\d{13}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const hoursFileExpiresAt = (id:string) => Number(id.slice(0,13)) + TTL;
+type FileUser = Pick<JwtUser,'id'|'roles'>;
 const missing = () => new NotFoundException('This file is unavailable or has expired.');
 type ReviewMeta = {
   id:string; ownerId:string; taskTypeId:string; uploader:string;
@@ -44,13 +46,20 @@ export class HoursReviewService implements OnModuleInit, OnModuleDestroy {
 
   private get key() { return this.config.getOrThrow<string>('APP_SECRET_ENCRYPTION_KEY'); }
 
-  private expireAt(id:string) { return Number(id.slice(0,13)) + TTL; }
+  async available(id:string) {
+    if (!archiveId.test(id) || hoursFileExpiresAt(id)<=Date.now()) return false;
+    const path = join(this.dir,'.'+id);
+    try {
+      const [index,body]=await Promise.all([lstat(path+'.meta'),lstat(path+'.bin')]);
+      return index.isFile() && body.isFile() && hoursFileExpiresAt(id)>Date.now();
+    } catch { return false; }
+  }
 
   async purge(now=Date.now()) {
     for (const entry of await this.entries()) {
       if (!entry.isFile() || !entry.name.startsWith('.')) continue;
       const [id,ext,...other] = entry.name.slice(1).split('.');
-      if (other.length || !['bin','meta'].includes(ext) || !archiveId.test(id) || this.expireAt(id)>now) continue;
+      if (other.length || !['bin','meta'].includes(ext) || !archiveId.test(id) || hoursFileExpiresAt(id)>now) continue;
       await unlink(join(this.dir,entry.name)).catch(error=>{
         if (error.code!=='ENOENT') this.logger.warn('Could not remove an expired schedule review copy.');
       });
@@ -80,15 +89,15 @@ export class HoursReviewService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async allowed(id:string,typeId:string,user:JwtUser) {
-    if (!archiveId.test(id) || this.expireAt(id)<=Date.now()) return null;
+  private async allowed(id:string,typeId:string,user:FileUser,ownerOnly=false) {
+    if (!archiveId.test(id) || hoursFileExpiresAt(id)<=Date.now()) return null;
     try {
       const raw = await readFile(join(this.dir,'.'+id+'.meta'),'utf8');
       const meta:ReviewMeta = JSON.parse(decrypt(raw,this.key));
       const admin = user.roles.some(r=>r===AccountRole.admin || r===AccountRole.super_admin);
-      if (meta.id!==id || meta.taskTypeId!==typeId || (!admin && meta.ownerId!==user.id)) return null;
+      if (meta.id!==id || meta.taskTypeId!==typeId || ((ownerOnly || !admin) && meta.ownerId!==user.id)) return null;
       const {name,kind,uploader,size}=meta;
-      return {id,name,kind,uploader,size,uploadedAt:Number(id.slice(0,13)),expiresAt:this.expireAt(id)};
+      return {id,name,kind,uploader,size,uploadedAt:Number(id.slice(0,13)),expiresAt:hoursFileExpiresAt(id)};
     } catch { return null; }
   }
 
@@ -103,13 +112,13 @@ export class HoursReviewService implements OnModuleInit, OnModuleDestroy {
     return files.sort((a,b)=>b.uploadedAt-a.uploadedAt);
   }
 
-  async download(id:string,typeId:string,user:JwtUser) {
-    if (!archiveId.test(id) || this.expireAt(id)<=Date.now()) throw missing();
+  async download(id:string,typeId:string,user:FileUser,ownerOnly=false) {
+    if (!archiveId.test(id) || hoursFileExpiresAt(id)<=Date.now()) throw missing();
     const files = await this.entries();
     const index = files.find(entry=>entry.isFile() && entry.name==='.'+id+'.meta');
     const body = files.find(entry=>entry.isFile() && entry.name==='.'+id+'.bin');
     if (!index || !body) throw missing();
-    const meta = await this.allowed(index.name.slice(1,-5),typeId,user);
+    const meta = await this.allowed(index.name.slice(1,-5),typeId,user,ownerOnly);
     if (!meta) throw missing();
     try {
       const data = await readFile(join(this.dir,body.name));
