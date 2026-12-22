@@ -23,6 +23,7 @@ aux_services_started=false
 promo_only=false
 promo_assets_switched=false
 paused_queues=""
+forwarding_paused=false
 caddy_config='/root/grocerytools/grocerytools/Caddyfile'
 caddy_backup=''
 caddy_on_standby=false
@@ -313,6 +314,89 @@ resume_background_queues() {
   paused_queues=""
 }
 
+# Only when updating the SFTP worker, drain the active files while the primary
+# still serves all traffic. Keep the scheduler on and queued work in Redis.
+drain_sftp() {
+  local initial
+  initial="$(docker exec guaro-backend-1 node -e '
+    const {Queue} = require("bullmq");
+    const q = new Queue("sftp-api", {connection:{host:"guaro-redis",port:6379}});
+    q.isPaused().then(p=>console.log(p?"paused":"running")).finally(()=>q.close());')" || return 1
+  if [ "$initial" = running ]; then paused_queues="sftp-api"; else test "$initial" = paused || return 1; fi
+  docker exec guaro-backend-1 node -e '
+    const {Queue} = require("bullmq");
+    const q = new Queue("sftp-api", {connection:{host:"guaro-redis",port:6379}});
+    (async () => {
+      try {
+        await q.pause();
+        for (let i=0; i<210; i++) {
+          const count = await q.getActiveCount();
+          if (!count) { console.log("SFTP worker drained"); return; }
+          if (i%6 === 0) console.log("Waiting for active SFTP jobs:",count);
+          await new Promise(resolve=>setTimeout(resolve,10000));
+        }
+        throw new Error("SFTP jobs still active; primary left running");
+      } finally { await q.close(); }
+    })().catch(e=>{ console.error(e.message); process.exit(1); });'
+}
+
+# Keep HTTP acceptance live on standby. Let external deliveries finish before
+# replacing their worker. New copies accumulate in Redis only during handover.
+drain_forwarding() {
+  local state
+  state="$(docker exec guaro-backend-1 node -e '
+    const { Queue } = require("bullmq");
+    const q = new Queue("didi-order-forwarding", {connection: {host:"guaro-redis",port:6379}});
+    (async () => {
+      try {
+        if (await q.isPaused()) { console.log("already"); return; }
+        await q.pause();
+        try {
+          for (let i=0; i<50; i++) {
+            if (!(await q.getActiveCount())) { console.log("drained"); return; }
+            await new Promise(resolve=>setTimeout(resolve, 250));
+          }
+          throw new Error("Forwarding is still active; leave primary running");
+        } catch (e) { await q.resume(); throw e; }
+      } finally { await q.close(); }
+    })().catch(e=>{ console.error(e.message); process.exit(1); });')" || return 1
+  case "$state" in
+    drained) forwarding_paused=true ;;
+    already) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+resume_forwarding() {
+  if [ "$forwarding_paused" = true ]; then
+    docker exec guaro-backend-standby node -e '
+      const { Queue } = require("bullmq");
+      const q = new Queue("didi-order-forwarding", {connection:{host:"guaro-redis",port:6379}});
+      q.resume().finally(()=>q.close()).catch(e=>{console.error(e.message); process.exit(1);});' || return 1
+    forwarding_paused=false
+  fi
+}
+
+protect_rollback() {
+  if [ "$caddy_on_standby" = true ]; then return 0; fi
+  test "$standby_backend_started" = true && test "$standby_frontend_started" = true || return 1
+  docker exec grocerytools-caddy-1 wget -T 5 -S -O /dev/null http://guaro-backend-standby:3000/auth/me 2>&1 \
+    | grep -Eq '^[[:space:]]+HTTP/[^ ]+ 401 ' || return 1
+  local next
+  next="$(mktemp /tmp/tequila-rollback.XXXXXX)" || return 1
+  sed -e 's/guaro-backend-1:3000/guaro-backend-standby:3000/g' \
+      -e 's/guaro-frontend-1:80/guaro-frontend-standby:80/g' "$caddy_backup" > "$next" || return 1
+  docker exec -i grocerytools-caddy-1 caddy validate --config /dev/stdin --adapter caddyfile < "$next" || return 1
+  cp -- "$next" "$caddy_config" || return 1
+  rm -f -- "$next"
+  docker exec grocerytools-caddy-1 caddy reload --config /etc/caddy/Caddyfile || return 1
+  caddy_on_standby=true
+  primary_drain_started_at="$(date +%s)"
+  wait_for_public_routes || return 1
+  drain_primary_acceptance || return 1
+  if [ "$forwarding_paused" = false ]; then drain_forwarding || return 1; fi
+}
+
 rollback_deployment() {
   rollback_failed=0
   echo "Deployment failed; restoring the previous checkout and service images" >&2
@@ -362,6 +446,7 @@ rollback_deployment() {
   fi
 
   if [ "$services_switched" = "true" ]; then
+    protect_rollback || { echo 'Rollback stopped to keep order receivers online' >&2; return 1; }
     if ! docker compose -f docker-compose.prod.yml --env-file .env.prod up -d \
       --no-build --no-deps --force-recreate backend frontend; then
       echo "Rollback error: could not recreate the previous services" >&2
@@ -410,6 +495,7 @@ on_exit() {
   if [ "$original_status" -ne 0 ] && [ "$rollback_armed" = "true" ]; then
     rollback_deployment || rollback_failed=1
   fi
+  resume_forwarding || rollback_failed=1
   if [ "$rollback_failed" -eq 0 ] && [ -n "$caddy_backup" ]; then
     if restore_primary_routes; then
       if [ "$caddy_reload_attempted" = "true" ]; then
@@ -565,6 +651,7 @@ docker tag "$previous_frontend_image" "$frontend_rollback_tag"
 rollback_armed=true
 
 if [ "$promo_only" != "true" ]; then
+  if printf '%s\n' "$release_changes" | grep -q '^backend/src/sftp-api/'; then drain_sftp; fi
   start_standby_routes
 fi
 
@@ -647,7 +734,7 @@ if ! wait_for_neto_worker 24; then
   docker compose -f docker-compose.prod.yml --env-file .env.prod logs --tail=120 neto-worker
   exit 1
 fi
-paused_queues="$(docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T backend node -e '
+other_queues="$(docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T backend node -e '
   const { Queue } = require("bullmq");
   const names = ["auto-fetch", "auto-turn-off-MX", "auto-turn-off-CO", "auto-turn-off-CR", "auto-turn-off-shop"];
   (async () => {
@@ -659,9 +746,10 @@ paused_queues="$(docker compose -f docker-compose.prod.yml --env-file .env.prod 
     }
     console.log(running.join(" "));
   })().catch(error => { console.error(error); process.exit(1); });')"
-if [ -n "$paused_queues" ]; then
+if [ -n "$other_queues" ]; then
+  paused_queues="${paused_queues:+$paused_queues }$other_queues"
   docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T \
-    -e "GUARO_QUEUES=$paused_queues" backend node -e '
+    -e "GUARO_QUEUES=$other_queues" backend node -e '
       const { Queue } = require("bullmq");
       (async () => {
         for (const name of process.env.GUARO_QUEUES.split(" ").filter(Boolean)) {
@@ -672,6 +760,7 @@ if [ -n "$paused_queues" ]; then
       })().catch(error => { console.error(error); process.exit(1); });'
 fi
 drain_primary_acceptance
+drain_forwarding
 services_switched=true
 docker compose -f docker-compose.prod.yml --env-file .env.prod up -d \
   --no-build --no-deps backend frontend
@@ -684,6 +773,7 @@ if ! wait_for_frontend 24; then
   exit 1
 fi
 
+resume_forwarding
 restore_primary_routes tequila
 # Confirm both public API prefixes and the new frontend asset through the production edge.
 workspace='https://workspace.didi-shop.com'

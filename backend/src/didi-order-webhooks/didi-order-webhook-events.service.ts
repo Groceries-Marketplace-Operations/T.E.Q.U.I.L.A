@@ -1,6 +1,6 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { DidiOrderWebhookShopResolutionSource, Prisma } from '@prisma/client';
-import { PrismaService } from '../prisma/prisma.service';
+import { API_DATABASE, PrismaService } from '../prisma/prisma.service';
 import { CentralOrderWebhookEventsQueryDto } from './dto/central-order-webhook-events-query.dto';
 import { OrderWebhookEventsQueryDto } from './dto/order-webhook-events-query.dto';
 import {
@@ -78,7 +78,7 @@ type SafeRequest = Prisma.DidiOrderWebhookRequestGetPayload<{ select: typeof REQ
 
 @Injectable()
 export class DidiOrderWebhookEventsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(@Inject(API_DATABASE) private readonly prisma: PrismaService) {}
 
   async findAll(applicationId: string, query: OrderWebhookEventsQueryDto) {
     const application = await this.findApplication(applicationId);

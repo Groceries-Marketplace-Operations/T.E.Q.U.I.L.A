@@ -12,6 +12,6 @@ export class ListAutoOpenResultsDto {
   brandRunId?: string;
 
   @IsOptional()
-  @IsIn(['pending', 'opened', 'failed', 'closed', 'request_failed', 'unverified', 'skipped', 'emergency', 'cr', 'configuration', 'simulation'])
+  @IsIn(['pending', 'opened', 'issues', 'failed', 'closed', 'request_failed', 'unverified', 'skipped', 'emergency', 'cr', 'configuration', 'simulation'])
   outcome?: string;
 }

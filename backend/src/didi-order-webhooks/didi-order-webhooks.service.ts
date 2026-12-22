@@ -17,6 +17,7 @@ import {
 } from '@prisma/client';
 import { createHash } from 'crypto';
 import { decrypt } from '../common/crypto.util';
+import { retryRead } from '../prisma/pool-control';
 import { PrismaService } from '../prisma/prisma.service';
 import { DidiStoreBindingCoordinator } from '../file-integrations/didi-store-binding-coordinator.service';
 import {
@@ -288,7 +289,7 @@ export class DidiOrderWebhooksService {
       - DIDI_ORDER_REMOTE_RESOLUTION_RESERVE_MS;
     if (!WEBHOOK_TOKEN_PATTERN.test(token)) throw new NotFoundException('Order webhook not found');
 
-    const application = await this.prisma.application.findFirst({
+    const application = await retryRead(() => this.prisma.application.findFirst({
       where: {
         orderWebhookTokenHash: hashToken(token),
         orderWebhookTokenEncrypted: { not: null },
@@ -308,7 +309,7 @@ export class DidiOrderWebhooksService {
         orderWebhookNativeToMxn: true,
         orderWebhookMxnPerUsd: true,
       },
-    });
+    }), 1);
     if (!application) throw new NotFoundException('Order webhook not found');
     if (!rawBody) throw new BadRequestException('Raw webhook body is unavailable');
     const webhookRoot = parseDidiOrderWebhookEnvelope(rawBody);

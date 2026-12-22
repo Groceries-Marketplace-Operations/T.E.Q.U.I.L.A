@@ -1,3 +1,4 @@
+import { ContainFailure } from '../queue/contain-failure';
 import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -367,6 +368,7 @@ export class TargetedMenuProcessor extends WorkerHost {
   }
 
   @OnWorkerEvent('failed')
+  @ContainFailure()
   onFailed(job: Job<{ executionId: string }> | undefined, error: Error) {
     this.logger.error(`Targeted menu job ${job?.id ?? 'unknown'} failed: ${error.message}`);
   }

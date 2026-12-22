@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { BAD_CANCELLATIONS } from '../didi-order-webhooks/order-status';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
@@ -5,7 +7,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { decrypt } from '../common/crypto.util';
 import { DIDI_BASE, getAuthToken, parseJsonKeepingIds } from '../queue/handlers/didi-food.util';
 import { ListStoreCrHistoryDto } from './dto/list-store-cr-history.dto';
-import { classifyOrder, monitoringWindow } from './completion-rate.util';
+import { classifyOrder, monitoringWindow, monitoringMinute } from './completion-rate.util';
 import { closureDestination, operationalDay, storeCrDecision } from './store-cr.util';
 
 const readyApplication = { deletedAt: null, orderWebhookCreatedAt: { not: null }, orderWebhookTokenHash: { not: null }, orderWebhookDisabledAt: null };
@@ -81,62 +83,140 @@ export class StoreCrService {
     };
   }
 
+  private completedCut?: number;
+  // Small process-local optimization only. Database keys still enforce idempotency
+  // across restarts, overlapping workers and retries of partially completed cuts.
+  private readonly snapshots = new Map<string, string>();
+  private snapshotDate = '';
+
   async evaluate(end: Date) {
-    const brands = await this.prisma.brand.findMany({ where: { deletedAt: null, crAutoClosureEnabled: true, application: readyApplication },
-      include: { shops: { where: { deletedAt: null }, select: { id: true, appShopId: true, shopId: true, name: true } } } });
+    if (this.completedCut === +end) return;
+    const date = end.toISOString().slice(0, 10);
+    if (date !== this.snapshotDate) {
+      this.snapshots.clear();
+      this.snapshotDate = date;
+    }
+    if (await this.evaluateShops(end)) this.completedCut = +end;
+  }
+
+  async evaluateRecent(now: Date, cut: Date) {
+    // A new eligible cancellation may complete a streak before the next full
+    // reconciliation. Restrict the lookup to indexed application + terminal time.
+    const end = monitoringMinute(now);
+    if (!end || +end <= +cut) return;
+    const apps = await this.prisma.brand.findMany({
+      where: { deletedAt: null, crAutoClosureEnabled: true, application: readyApplication },
+      select: { applicationId: true }, distinct: ['applicationId'],
+    });
+    if (!apps.length) return;
+    const changes = await this.prisma.completionRateOrder.findMany({
+      where: {
+        applicationId: { in: apps.map(a => a.applicationId!) },
+        terminalTime: { gte: new Date(Math.max(+cut, +end - 120_000)), lt: end },
+        status: { in: [...BAD_CANCELLATIONS] },
+      },
+      select: { applicationId: true, appShopId: true, didiShopId: true },
+    });
+    if (changes.length) await this.evaluateShops(end, changes);
+  }
+
+  private async evaluateShops(end: Date, changes?: { applicationId: string; appShopId: string | null; didiShopId: string | null }[]) {
+    const affected = changes && new Set(changes.map(c => c.applicationId + (c.appShopId ? ':app:' + c.appShopId : ':shop:' + c.didiShopId)));
+    const brands = await this.prisma.brand.findMany({
+      where: { deletedAt: null, crAutoClosureEnabled: true, application: readyApplication,
+        ...(changes && { applicationId: { in: [...new Set(changes.map(c => c.applicationId))] } }) },
+      select: {
+        id: true, brandName: true, applicationId: true, country: true,
+        crAutoClosureThreshold: true, crAutoClosureMinOrders: true, crAutoClosureConsecutiveCancellations: true,
+        shops: { where: { deletedAt: null, ...(changes && { OR: [
+          { appShopId: { in: changes.flatMap(c => c.appShopId ? [c.appShopId] : []) } },
+          { shopId: { in: changes.flatMap(c => c.didiShopId ? [c.didiShopId] : []) } },
+        ] }) }, select: { id: true, appShopId: true, shopId: true, name: true } },
+      },
+    });
+    let complete = true;
     for (const brand of brands) {
-      const day = operationalDay(brand.country, end);
-      const existing = await this.prisma.storeCrDecision.findMany({ where: { brandId: brand.id, windowEnd: end }, select: { shopId: true } });
-      const evaluated = new Set(existing.map(row => row.shopId));
-      const shops = brand.shops.filter(shop => !evaluated.has(shop.id));
-      if (!shops.length) continue;
-      const orders = await this.prisma.completionRateOrder.findMany({ where: {
-        applicationId: brand.applicationId!, terminalTime: { gte: day.start, lt: end },
-        OR: [{ appShopId: { in: shops.map(s => s.appShopId) } }, { appShopId: null, didiShopId: { in: shops.map(s => s.shopId) } }],
-      } });
-      const byAppShop = new Map(shops.map(shop => [shop.appShopId, shop.id]));
-      const byDidiShop = new Map(shops.map(shop => [shop.shopId, shop.id]));
-      const grouped = new Map<string, Order[]>();
-      for (const order of orders) {
-        const shopId = order.appShopId ? byAppShop.get(order.appShopId) : byDidiShop.get(order.didiShopId ?? '');
-        if (!shopId) continue;
-        const rows = grouped.get(shopId) ?? [];
-        rows.push(order); grouped.set(shopId, rows);
-      }
-      for (const shop of shops) {
-        const { decision, snapshot, unknown } = evaluateStore(grouped.get(shop.id) ?? [], brand);
-        try {
-          await this.prisma.$transaction(async tx => {
-            // Same lock as Auto Open's shared permit. A pending closure becomes
-            // visible before any subsequent opening can pass its final check.
-            await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(CAST(${brand.id} AS text), 0))`;
-            const current = await tx.brand.findFirst({ where: { id: brand.id, deletedAt: null, crAutoClosureEnabled: true,
-              applicationId: brand.applicationId, crAutoClosureThreshold: brand.crAutoClosureThreshold,
-              crAutoClosureMinOrders: brand.crAutoClosureMinOrders,
-              crAutoClosureConsecutiveCancellations: brand.crAutoClosureConsecutiveCancellations, application: readyApplication } });
-            if (!current) return;
-            const previous = await tx.storeCrClosure.findUnique({ where: { shopId_operationalStart: { shopId: shop.id, operationalStart: day.start } } });
-            let reason = decision.reason;
-            const reusable = previous?.status === 'suppressed' && decision.reason === 'closure_requested';
-            if (previous && !reusable) reason = 'already_requested_today';
-            else if (reason === 'closure_requested' && !this.destination()) reason = 'destination_unconfigured';
-            await tx.storeCrDecision.create({ data: { brandId: brand.id, shopId: shop.id, windowStart: day.start, windowEnd: end,
-              ...snapshot, unknown, completionRate: decision.cr, reason } });
-            if (reason !== 'closure_requested') return;
-            const data = { brandId: brand.id, shopId: shop.id, applicationId: brand.applicationId!, appShopId: shop.appShopId,
-              brandName: brand.brandName, shopName: shop.name ?? shop.appShopId, operationalStart: day.start, blockedUntil: day.end,
-              evaluatedAt: end, completionRate: decision.cr!, ...snapshot };
-            if (reusable) {
-              await tx.storeCrClosure.update({ where: { id: previous!.id }, data: { ...data, status: 'pending', attempts: 0, error: null } });
-            } else await tx.storeCrClosure.create({ data });
-          }, { timeout: 15_000 });
-        } catch (error) {
-          if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') continue;
-          this.logger.error(`CR decision could not be persisted for shop ${shop.id}; next tick will retry`);
+      try {
+        const day = operationalDay(brand.country, end);
+        const shops = brand.shops.filter(s => !affected || affected.has(brand.applicationId + ':app:' + s.appShopId)
+          || affected.has(brand.applicationId + ':shop:' + s.shopId));
+        if (!shops.length) continue;
+        const orders = await this.prisma.completionRateOrder.findMany({ where: {
+          applicationId: brand.applicationId!, terminalTime: { gte: day.start, lt: end },
+          OR: [{ appShopId: { in: shops.map(s => s.appShopId) } }, { appShopId: null, didiShopId: { in: shops.map(s => s.shopId) } }],
+        }, select: { orderId: true, appShopId: true, didiShopId: true, status: true, createdTime: true, terminalTime: true } });
+        if (!orders.length) continue;
+        const byAppShop = new Map(shops.map(shop => [shop.appShopId, shop]));
+        const byDidiShop = new Map(shops.map(shop => [shop.shopId, shop]));
+        const grouped = new Map<typeof shops[number], Order[]>();
+        for (const order of orders) {
+          const shop = order.appShopId ? byAppShop.get(order.appShopId) : byDidiShop.get(order.didiShopId ?? '');
+          if (!shop || (order.didiShopId && order.didiShopId !== shop.shopId)) continue;
+          const rows = grouped.get(shop) ?? [];
+          rows.push(order);
+          grouped.set(shop, rows);
         }
+        if (!grouped.size) continue;
+        const closures = await this.prisma.storeCrClosure.findMany({
+          where: { brandId: brand.id, operationalStart: day.start, status: { not: 'suppressed' } }, select: { shopId: true },
+        });
+        const requested = new Set(closures.map(row => row.shopId));
+        const history: Prisma.StoreCrDecisionCreateManyInput[] = [];
+        const fingerprints: [string, string][] = [];
+        for (const [shop, shopOrders] of grouped) {
+          const { decision, snapshot, unknown } = evaluateStore(shopOrders, brand);
+          const base = { brandId: brand.id, shopId: shop.id, windowStart: day.start, windowEnd: end,
+            ...snapshot, unknown, completionRate: decision.cr };
+          if (decision.reason !== 'closure_requested' || requested.has(shop.id)) {
+            if (changes) continue;
+            const reason = requested.has(shop.id) ? 'already_requested_today' : decision.reason;
+            const fingerprint = createHash('sha256').update(JSON.stringify([+day.start, brand.id, brand.applicationId, reason, snapshot])).digest('hex');
+            if (this.snapshots.get(shop.id) === fingerprint) continue;
+            history.push({ ...base, reason });
+            fingerprints.push([shop.id, fingerprint]);
+            continue;
+          }
+          try {
+            await this.prisma.$transaction(async tx => {
+              // Only requests that could block Auto Open need this exclusive lock.
+              // Re-read configuration and any concurrent closure while holding it.
+              await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
+              await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(CAST(${brand.id} AS text), 0))`;
+              const current = await tx.brand.findFirst({ where: { id: brand.id, deletedAt: null, crAutoClosureEnabled: true,
+                applicationId: brand.applicationId, crAutoClosureThreshold: brand.crAutoClosureThreshold,
+                crAutoClosureMinOrders: brand.crAutoClosureMinOrders,
+                crAutoClosureConsecutiveCancellations: brand.crAutoClosureConsecutiveCancellations, application: readyApplication } });
+              if (!current) return;
+              const previous = await tx.storeCrClosure.findUnique({ where: { shopId_operationalStart: { shopId: shop.id, operationalStart: day.start } } });
+              const reason = previous && previous.status !== 'suppressed' ? 'already_requested_today'
+                : this.destination() ? 'closure_requested' : 'destination_unconfigured';
+              await tx.storeCrDecision.create({ data: { ...base, reason } });
+              if (reason !== 'closure_requested') return;
+              const data = { brandId: brand.id, shopId: shop.id, applicationId: brand.applicationId!, appShopId: shop.appShopId,
+                brandName: brand.brandName, shopName: shop.name ?? shop.appShopId, operationalStart: day.start, blockedUntil: day.end,
+                evaluatedAt: end, completionRate: decision.cr!, ...snapshot };
+              if (previous) {
+                await tx.storeCrClosure.update({ where: { id: previous.id }, data: { ...data, status: 'pending', attempts: 0, error: null } });
+              } else await tx.storeCrClosure.create({ data });
+            }, { timeout: 15_000 });
+            this.snapshots.delete(shop.id);
+          } catch (error) {
+            if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') continue;
+            complete = false;
+            this.logger.error(`CR decision could not be persisted for shop ${shop.id}; next cycle will retry`);
+          }
+        }
+        // Never take a brand lock or retain a connection per healthy store.
+        for (let offset = 0; offset < history.length; offset += 250) {
+          await this.prisma.storeCrDecision.createMany({ data: history.slice(offset, offset + 250), skipDuplicates: true });
+          for (const [id, fingerprint] of fingerprints.slice(offset, offset + 250)) this.snapshots.set(id, fingerprint);
+        }
+      } catch {
+        complete = false;
+        this.logger.error(`CR evaluation failed for brand ${brand.id}; continuing with the remaining brands`);
       }
     }
+    return complete;
   }
 
   async processPending(now = new Date()) {
@@ -150,11 +230,18 @@ export class StoreCrService {
       data: { notificationStatus: 'pending' } });
     await this.prisma.storeCrClosure.updateMany({ where: { status: { in: ['pending', 'failed'] }, blockedUntil: { lte: now } },
       data: { status: 'expired', error: 'El día operativo terminó antes de confirmar el cierre' } });
-    if (!monitoringWindow(now)) return;
+    if (!monitoringWindow(now, 'store')) return;
     const pending = await this.prisma.storeCrClosure.findMany({ where: { status: { in: ['pending', 'failed', 'unknown'] },
-      attempts: { lt: 3 }, blockedUntil: { gt: now } }, orderBy: { createdAt: 'asc' }, take: 20 });
-    for (let offset = 0; offset < pending.length; offset += 3) {
-      await Promise.all(pending.slice(offset, offset + 3).map(row => this.close(row.id)));
+      attempts: { lt: 3 }, blockedUntil: { gt: now } }, orderBy: { createdAt: 'asc' }, take: 20, select: { id: true, brandId: true } });
+    // Parallel requests for the same brand would compete for the same exclusive
+    // lock and could consume a retry without reaching the provider.
+    const queue = pending.slice();
+    while (queue.length) {
+      const first = queue.shift()!;
+      const other = queue.findIndex(row => row.brandId !== first.brandId);
+      const batch = other === -1 ? [first] : [first, ...queue.splice(other, 1)];
+      const results = await Promise.allSettled(batch.map(row => this.close(row.id)));
+      if (results.some(r => r.status === 'rejected')) this.logger.warn('Pending CR closure could not be processed; will retry');
     }
   }
 
@@ -180,14 +267,14 @@ export class StoreCrService {
         const shop = await tx.shop.findFirst({ where: { id: row.shopId, appShopId: row.appShopId, deletedAt: null, brandId: row.brandId,
           brand: { deletedAt: null, crAutoClosureEnabled: true, applicationId: row.applicationId, application: readyApplication } }, include: { brand: true } });
         const time = new Date();
-        if (!shop || !this.destination() || !monitoringWindow(time) || row.blockedUntil <= time
+        if (!shop || !this.destination() || !monitoringWindow(time, 'store') || row.blockedUntil <= time
           || operationalDay(shop.brand.country, time).start.getTime() !== row.operationalStart.getTime()) {
           await tx.storeCrClosure.update({ where: { id }, data: { status: priorUnknown ? 'unknown' : 'suppressed', error: 'Configuración, aplicación o día operativo ya no permite cerrar' } });
           return;
         }
         const orders = await tx.completionRateOrder.findMany({ where: { applicationId: row.applicationId,
           terminalTime: { gte: row.operationalStart, lt: time },
-          OR: [{ appShopId: row.appShopId }, { appShopId: null, didiShopId: shop.shopId }] } });
+          OR: [{ appShopId: row.appShopId, OR: [{ didiShopId: null }, { didiShopId: shop.shopId }] }, { appShopId: null, didiShopId: shop.shopId }] } });
         const { decision, snapshot } = evaluateStore(orders, shop.brand);
         if (decision.reason !== 'closure_requested') {
           await tx.storeCrClosure.update({ where: { id }, data: { status: priorUnknown ? 'unknown' : 'suppressed', error: `Revalidación: ${decision.reason}` } });

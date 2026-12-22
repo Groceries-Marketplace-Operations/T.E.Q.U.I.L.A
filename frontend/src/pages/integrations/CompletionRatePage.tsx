@@ -23,7 +23,11 @@ interface Brand extends Config {
   id: string; brandName: string; country: string; applicationId: string | null;
   application: { appName: string } | null; webhookReady: boolean; _count: { shops: number };
 }
-interface Destinations { dchatConfigured: boolean; closureDchatConfigured: boolean }
+interface Destinations {
+  dchatConfigured: boolean;
+  closureDchatConfigured: boolean;
+  preventive?: { enabled: boolean; minutes: number; minimum: number };
+}
 
 const views = {
   config: 'Configuración', alerts: 'Alertas', closures: 'Cierres', decisions: 'Evaluaciones', changes: 'Cambios',
@@ -39,7 +43,7 @@ function Toggle({ label, checked, ready, change }: {
   </label>;
 }
 
-function BrandConfiguration({ brand, dchatConfigured, closureDchatConfigured }: Destinations & { brand: Brand }) {
+function BrandConfiguration({ brand, dchatConfigured, closureDchatConfigured, preventive }: Destinations & { brand: Brand }) {
   const { account } = useAuth();
   const canEdit = hasPermission(account, 'integrations.completion_rate.configure');
   const [view, setView] = useState<keyof typeof views>('config');
@@ -92,6 +96,10 @@ function BrandConfiguration({ brand, dchatConfigured, closureDchatConfigured }: 
               <Toggle label="Activar alertas por marca" checked={form.crAlertsEnabled} ready={brand.webhookReady && dchatConfigured}
                 change={crAlertsEnabled => change({ crAlertsEnabled })} />
             </div>
+            {preventive?.enabled && form.crAlertsEnabled && <p>
+              Se avisa si una tienda acumula al menos {preventive.minimum} pedidos sin aceptación registrada en Tequila y sin avance
+              durante {preventive.minutes} minutos o más. El aviso distingue los pedidos de Shopper y no activa cierres.
+            </p>}
             {!dchatConfigured && <p className="cr-notice">Falta configurar el grupo de alertas de D-Chat.</p>}
             <div className="cr-fields">
               {field('crBaselineCancelRate', 'Cancelación base', 0, '%')}
@@ -114,7 +122,8 @@ function BrandConfiguration({ brand, dchatConfigured, closureDchatConfigured }: 
               {field('crAutoClosureConsecutiveCancellations', 'Cancelaciones consecutivas', 0)}
             </div>
             {validNumbers && <p className="cr-preview">Se cierra con <strong>CR &lt; {form.crAutoClosureThreshold}%</strong> y al menos <strong>{form.crAutoClosureMinOrders} órdenes</strong>{streak > 0 && <>, o con <strong>{streak} cancelaciones válidas consecutivas</strong> al final, incluso sin alcanzar el mínimo</>}.</p>}
-            <p>Usa 0 para desactivar la regla de cancelaciones consecutivas. Auto Open respeta el cierre hasta las próximas 04:00 locales.</p>
+            <p>Se revisan las cancelaciones recientes cada minuto y el acumulado cada 10 minutos. Una cancelación sin clasificar queda fuera del CR y no impide un cierre justificado por otras órdenes.</p>
+            <p>Usa 0 para desactivar la regla de cancelaciones consecutivas. Auto Open respeta el cierre hasta las próximas 04:00 de {zone}.</p>
           </section>
           <div className="cr-actions">
             {save.isSuccess && <span role="status">Configuración guardada</span>}
@@ -267,7 +276,7 @@ export default function CompletionRatePage() {
       <div className="cr-page">
         <header className="cr-title">
           <h1>Alertas y cierres por Completion Rate</h1>
-          <p>Revisión cada 15 minutos · 06:00 a 03:00 del día siguiente (CDMX)</p>
+          <p>Cancelaciones recientes cada minuto · Revisión por tienda cada 10 minutos · Alertas por marca cada 15 minutos · 06:00 a 03:00 del día siguiente (CDMX)</p>
         </header>
         {query.isPending && <p>Cargando marcas…</p>}
         {query.isError && <p role="alert">No fue posible cargar las marcas. <button className="btn" onClick={() => query.refetch()}>Reintentar</button></p>}
@@ -294,7 +303,7 @@ export default function CompletionRatePage() {
               {filteredBrands.length === 0 && <p className="cr-empty">Sin coincidencias</p>}
             </div>
           </aside>
-          <BrandConfiguration key={brand.id} brand={brand} dchatConfigured={query.data.dchatConfigured} closureDchatConfigured={query.data.closureDchatConfigured} />
+          <BrandConfiguration key={brand.id} brand={brand} dchatConfigured={query.data.dchatConfigured} closureDchatConfigured={query.data.closureDchatConfigured} preventive={query.data.preventive} />
         </div>}
       </div>
     </main>

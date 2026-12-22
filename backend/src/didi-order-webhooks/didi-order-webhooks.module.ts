@@ -1,3 +1,4 @@
+import { OrderPrismaService, PrismaService } from '../prisma/prisma.service';
 import { Module } from '@nestjs/common';
 import { CompletionRateOrderService } from './completion-rate-order.service';
 import { BullModule } from '@nestjs/bullmq';
@@ -24,6 +25,7 @@ import {
     CentralDidiOrderWebhookEventsController,
   ],
   providers: [
+    { provide: PrismaService, useExisting: OrderPrismaService },
     CompletionRateOrderService,
     DidiOrderWebhooksService,
     DidiOrderWebhookEventsService,

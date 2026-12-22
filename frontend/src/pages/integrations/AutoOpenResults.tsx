@@ -1,6 +1,8 @@
 import { useState, useEffect } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useSearchParams } from 'react-router-dom';
 import { integrationsApi } from '../../api';
+import client from '../../api/client';
 import { useLang, intlLocaleForLang } from '../../i18n';
 import type { AutoOpenPool, AutoOpenExecution, AutoOpenShopResult } from '../../types';
 import './auto-open-results.css';
@@ -25,15 +27,17 @@ function useLabels() {
     simulation: l('Simulada', 'Simulated', '模拟'),
   };
   const reasons: Record<string, string> = {
-    pending: l('DiDi aceptó la apertura. Falta consultar shop/detail', 'Accepted. Waiting for shop/detail', 'DiDi 已接受，等待查询 shop/detail'),
-    verify_auth: l('DiDi aceptó la apertura. Falló la autenticación al verificar', 'Accepted. Verification authentication failed', '请求已接受，验证时认证失败'),
+    pending: l('Falta comprobar el estado final de la tienda', 'Waiting for a final status check', '等待店铺状态确认'),
+    verify_auth: l('Falló la autenticación al verificar', 'Verification authentication failed', '验证时认证失败'),
     biz_open: l('DiDi confirmó la tienda abierta', 'DiDi confirmed the store is open', 'DiDi 确认营业') + ' (biz_status = 1)',
-    biz_closed: l('DiDi aceptó la solicitud y reportó la tienda cerrada', 'DiDi accepted the request but reported closed', 'DiDi 接受请求后仍显示关闭') + ' (biz_status = 2)',
+    biz_closed: l('DiDi reportó la tienda cerrada', 'DiDi reported the store closed', 'DiDi 报告店铺已关闭') + ' (biz_status = 2)',
     auth: l('Falló la autenticación en DiDi', 'DiDi authentication failed', 'DiDi 认证失败'),
+    auth_cooldown: l('Pausa tras rechazos de autorización 10101. Revisa la vinculación.', 'Paused after repeated 10101 errors. Check the store link.', '多次发生 10101 授权错误，暂停重试。请核对店铺绑定。'),
+    guard: l('Falló la validación interna previa a la apertura', 'Pre-opening validation failed', '开店前内部校验失败'),
     request: l('No se pudo solicitar la apertura', 'Opening request failed', '开店请求失败'),
     no_ack: l('Sin respuesta válida a la solicitud de apertura', 'No valid acknowledgement', '未收到有效回执'),
     identity: l('Los identificadores de la tienda no coinciden', 'Store identifiers did not match', '店铺标识不匹配'),
-    detail: l('DiDi aceptó la solicitud. No se pudo leer el estado', 'Accepted, status lookup failed', '请求已接受，查询状态失败'),
+    detail: l('No se pudo leer el estado', 'Status lookup failed', '查询状态失败'),
     unknown_status: l('DiDi devolvió un estado desconocido', 'Unrecognized store status', '未知营业状态'),
     emergency: l('Omitida por una emergencia vigente', 'Skipped due to emergency', '紧急状态，已跳过'),
     cr: l('Omitida por protección de tasa de finalización', 'Skipped due to completion rate protection', '完单率保护，已跳过'),
@@ -50,8 +54,8 @@ function useLabels() {
   };
   const phase = (run: Summary) => run.status !== 'running' ? status[run.status]
     : run.dryRun ? l('Simulando', 'Simulating', '模拟中')
-    : run.verificationStartedAt ? l('2 de 2 · Validando con shop/detail', '2 of 2 · Checking shop/detail', '2/2 · 正在查询 shop/detail')
-    : l('1 de 2 · Solicitando aperturas', '1 of 2 · Sending opening requests', '1/2 · 正在请求开店');
+    : run.verificationStartedAt ? l('Revisando pendientes', 'Rechecking pending stores', '重新检查待验证店铺')
+    : l('Solicitando y verificando aperturas', 'Opening and verifying stores', '正在请求并确认开店');
   return { l, n, time, states, reasons, phase };
 }
 
@@ -100,8 +104,8 @@ export function OpenGuide({ hasCR = false }: { hasCR?: boolean }) {
       <h4>{l('Resultados de una ejecución', 'Run results', '执行结果')}</h4>
       <dl className="ao-glossary">
         <div><dt>{l('Pendientes de validar', 'Awaiting verification', '待验证')}</dt><dd>{l(
-          'DiDi aceptó la solicitud. La consulta de estado sigue en cola o en curso.',
-          'DiDi accepted the request. The status check is queued or in progress.', '请求已接受，正在等待或执行状态查询。')}</dd></div>
+          'La comprobación del estado sigue en curso o en espera.',
+          'The status check is queued or in progress.', '正在等待或执行状态查询。')}</dd></div>
         <div><dt>{l('Abiertas', 'Confirmed open', '确认营业')}</dt><dd>{l(
           'DiDi confirmó la tienda abierta al consultar su estado. En el historial antiguo solo se registraban solicitudes aceptadas.',
           'DiDi reported the store open when checked. Older runs only recorded accepted requests.', '查询时 DiDi 确认营业。旧记录只显示已接受的请求。')}</dd></div>
@@ -123,12 +127,15 @@ export function OpenGuide({ hasCR = false }: { hasCR?: boolean }) {
         <li>{l('Para calcular las candidatas restamos del total las tiendas sin aplicación activa y las protegidas. Antes de abrir volvemos a comprobar las protecciones.',
           'We select stores with an active application and skip protected stores before opening.',
           '筛选应用有效的店铺，开店前跳过受保护的店铺。')}</li>
-        <li>{l('En LIVE enviamos setStatus a las tiendas candidatas de todas las marcas del pool. Si DiDi acepta la solicitud, la tienda queda pendiente de validar.',
-          'In LIVE mode, we send setStatus for eligible stores across all brands in the pool. Accepted requests await verification.',
-          '正式运行时，向组内所有品牌的候选店铺发送 setStatus，已接受的请求等待验证。')}</li>
-        <li>{l('Cuando terminan todos los intentos del pool, una cola independiente consulta únicamente las solicitudes aceptadas. El resumen final espera a que termine la validación.',
-          'After all opening attempts in the pool finish, a separate queue checks accepted requests only. The final summary waits for verification.',
-          '组内所有开店尝试结束后，独立队列仅验证已接受的请求。验证结束后发送汇总。')}</li>
+        <li>{l('En LIVE procesamos varias tiendas en paralelo. Tras solicitar la apertura comprobamos el estado de cada tienda mientras continúan las demás.',
+          'In LIVE mode we process stores in parallel and check the status of each store right after its opening request.',
+          '正式运行时并行处理店铺，提交开店请求后立即检查店铺状态。')}</li>
+        <li>{l('Si la primera consulta no confirma la apertura o falta un acuse de DiDi, volvemos a consultar el estado al final. El resumen espera a que termine esa revisión.',
+          'If the first check does not confirm the opening or the acknowledgement is missing, a final read checks the store before the report is sent.',
+          '首次检查未确认营业或缺少回执时，发送汇总前会再次查询状态。')}</li>
+        <li>{l('Tras rechazos repetidos de autorización 10101, las ejecuciones programadas pausan los intentos de esa tienda. Revisa su vinculación. Una ejecución manual vuelve a consultar la autorización.',
+          'Repeated 10101 errors pause scheduled attempts for the store. Check its link. A manual run checks authorization again.',
+          '多次发生 10101 授权错误后，定时任务将暂停处理该店铺。请检查其绑定，手动运行可重新检查授权。')}</li>
         <li>{l('Consultamos shop/detail y comprobamos Shop ID y AppShopID. Si biz_status es 1, la tienda está abierta. Si es 2, sigue cerrada y cuenta como fallida.',
           'We match both store IDs in shop/detail. A biz_status of 1 confirms open. A 2 means still closed and counts as failed.',
           '通过 shop/detail 核对两个店铺标识。biz_status 为 1 表示营业，为 2 表示仍关闭，计入失败。')}</li>
@@ -200,20 +207,20 @@ function checkpointTotals(run: AutoOpenExecution): Summary {
   return totals;
 }
 
-function ExecutionDetails({ poolId, run }: { poolId: string; run: AutoOpenExecution }) {
+function ExecutionDetails({ poolId, run, initialFilter = '' }: { poolId: string; run: AutoOpenExecution; initialFilter?: string }) {
   const { l, n, reasons, states, time, phase } = useLabels();
   const [brandRunId, setBrand] = useState('');
-  const [outcome, setOutcome] = useState('');
+  const [view, setView] = useState({ outcome: initialFilter, page: 1 });
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState(false);
   const [text, setText] = useState('');
   const [search, setSearch] = useState('');
-  const [page, setPage] = useState(1);
   const old = legacy(run);
   const busy = active(run);
+  const { outcome, page } = !busy && view.outcome === 'pending' ? { outcome: '', page: 1 } : view;
+  const setPage = (next: number) => setView({ outcome, page: next });
   useEffect(() => {
-    if (!busy && outcome === 'pending') { setOutcome(''); setPage(1); }
-  }, [busy, outcome]);
-  useEffect(() => {
-    const timer = window.setTimeout(() => { setSearch(text.trim()); setPage(1); }, 300);
+    const timer = window.setTimeout(() => { setSearch(text.trim()); setView(prev => ({ ...prev, page: 1 })); }, 300);
     return () => window.clearTimeout(timer);
   }, [text]);
   const q = useQuery({
@@ -224,15 +231,36 @@ function ExecutionDetails({ poolId, run }: { poolId: string; run: AutoOpenExecut
     enabled: !old,
     refetchInterval: busy ? 5000 : false,
   });
-  const pick = (value: string) => { setOutcome(value); setPage(1); };
+  const pick = (value: string) => setView({ outcome: value, page: 1 });
   const response = q.data;
+  const download = async () => {
+    setExporting(true);
+    setExportError(false);
+    try {
+      const { data } = await client.get<Blob>(`/integrations/auto-open/pools/${poolId}/executions/${run.id}/results.xlsx`, {
+        params: { brandRunId: brandRunId || undefined, outcome: outcome || undefined, search: search || undefined },
+        responseType: 'blob',
+      });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(data);
+      link.download = 'Auto-Open-' + run.id + '.xlsx';
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    } catch {
+      setExportError(true);
+    } finally {
+      setExporting(false);
+    }
+  };
   const previous = run.brandRuns?.length ? run.brandRuns : run.logs?.brands ?? [];
   const hasCR = run.shopsSkippedCrClosure != null;
   const runs = run.brandRuns ?? [];
+  const noApp = runs.filter(b => b.errorMessage === 'No active application linked');
   const totalPages = Math.max(1, Math.ceil((response?.total ?? 0) / 25));
   const retry = <button type="button" className="btn btn-ghost btn-sm" onClick={() => q.refetch()}>{l('Reintentar', 'Retry', '重试')}</button>;
   const options = [
     ['', l('Todos los resultados', 'All results', '所有结果')],
+    ['issues', l('Incidencias y sin confirmar', 'Failures and unverified', '失败和未确认')],
     ...(run.dryRun ? [['simulation', states.simulation]] : [
       ...(busy || outcome === 'pending' ? [['pending', states.pending]] : []),
       ['opened', states.opened], ['unverified', states.unverified],
@@ -269,9 +297,13 @@ function ExecutionDetails({ poolId, run }: { poolId: string; run: AutoOpenExecut
       ))}</div>
     </> : <>
       {run.dryRun && <p className="ao-note">{l('Simulación. No se enviaron aperturas a DiDi.', 'Simulation. No requests sent to DiDi.', '仅模拟，未发送开店请求。')}</p>}
-      {runs.some(b => b.errorMessage && !b.shopsFailed && !b.shopsUnverified) &&
-        runs.filter(b => b.errorMessage && !b.shopsFailed && !b.shopsUnverified).map(b =>
-          <p key={b.id} className="ao-warning">{b.brandName} — {b.errorMessage}</p>)}
+      {!!noApp.length && <details className="ao-warning">
+        <summary>{l('Marcas sin aplicación activa', 'Brands without an active app', '没有有效应用的品牌')} ({noApp.length})</summary>
+        {noApp.map(b =>
+          <div key={b.id}>{b.brandName} · {n(b.totalShops)} {l('tiendas', 'stores', '店铺')}</div>)}
+      </details>}
+      {runs.filter(b => b.errorMessage && b.errorMessage !== 'No active application linked' && !b.shopsFailed && !b.shopsUnverified).map(b =>
+        <p key={b.id} className="ao-warning">{b.brandName} — {b.errorMessage}</p>)}
       <div className="ao-filters">
         <input type="search" className="form-input" value={text} onChange={e => setText(e.target.value)}
           maxLength={120} placeholder={l('Tienda, Shop ID o AppShopID', 'Store, Shop ID or AppShopID', '店铺、Shop ID 或 AppShopID')}
@@ -288,6 +320,15 @@ function ExecutionDetails({ poolId, run }: { poolId: string; run: AutoOpenExecut
           setBrand(''); setText(''); setSearch(''); pick('');
         }}>{l('Limpiar', 'Clear', '清除')}</button>
       </div>
+      {!busy && !!response?.total && <div className="ao-run-picker ao-export">
+        <button type="button" className="btn btn-ghost btn-sm" onClick={download}
+          disabled={exporting || q.isFetching || search !== text.trim()}>
+          {exporting ? l('Preparando Excel…', 'Preparing Excel…', '正在准备 Excel…')
+            : l('Descargar Excel', 'Download Excel', '下载 Excel')} · {n(response.total)}
+        </button>
+        <small>{l('Incluye todas las páginas del filtro actual.', 'Includes all pages matching the filters.', '包括符合条件的所有页面。')}</small>
+        {exportError && <span role="alert">{l('No se pudo generar el archivo.', 'Could not create the file.', '无法生成文件。')}</span>}
+      </div>}
       {q.isError ? <p role="alert">{l('No se pudo cargar el detalle.', 'Unable to load results.', '无法加载明细。')} {retry}</p>
         : !response ? <p role="status">{l('Cargando resultados…', 'Loading results…', '加载中…')}</p>
         : <>
@@ -303,7 +344,7 @@ function ExecutionDetails({ poolId, run }: { poolId: string; run: AutoOpenExecut
                   <td><span className="ao-badge" data-tone={r.outcome}>{states[r.outcome]}</span></td>
                   <td><strong>{r.shopName || r.appShopId}</strong><small>Shop ID {r.shopId}</small><small>AppShopID {r.appShopId}</small></td>
                   <td>{r.brandRun.brandName}</td>
-                  <td>{reasons[r.reason] ?? r.reason}{r.code && <small>DiDi · {r.code}</small>}</td>
+                  <td>{reasons[r.reason] ?? r.reason}{r.code && <small>{r.reason === 'guard' ? 'Tequila' : 'DiDi'} · {r.code}</small>}</td>
                   <td>{time(r.recordedAt)}</td>
                 </tr>)}</tbody>
             </table>
@@ -319,6 +360,43 @@ function ExecutionDetails({ poolId, run }: { poolId: string; run: AutoOpenExecut
         </>}
     </>}
   </>;
+}
+
+// Fetch the linked run by ID even after it has left the first 20 history entries.
+export function LinkedOpeningReport() {
+  const { l, time, phase } = useLabels();
+  const [params, setParams] = useSearchParams();
+  const pool = params.get('poolId') ?? '';
+  const execution = params.get('executionId') ?? '';
+  const filter = params.get('outcome') === 'issues' ? 'issues' : '';
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  const valid = uuid.test(pool) && uuid.test(execution);
+  const query = useQuery({
+    queryKey: ['auto-open-linked', pool, execution],
+    queryFn: ({ signal }) => client.get<AutoOpenExecution>(`/integrations/auto-open/pools/${pool}/executions/${execution}`, { signal })
+      .then(response => response.data),
+    enabled: valid,
+    retry: false,
+    refetchInterval: q => q.state.data && active(q.state.data) ? 5000 : false,
+  });
+  if (!execution) return null;
+  const run = query.data;
+  const close = () => {
+    const next = new URLSearchParams(params);
+    ['poolId', 'executionId', 'outcome'].forEach(k => next.delete(k));
+    setParams(next, { replace: true });
+  };
+  return <section className="card ao-results ao-linked">
+    <div className="ao-run-picker">
+      <h3>{l('Ejecución del aviso', 'Run from notification', '通知中的执行记录')}</h3>
+      {run && <strong>{time(run.createdAt)} · {run.dryRun ? 'DRY RUN' : 'LIVE'} · {phase(run)}</strong>}
+      <button type="button" className="btn btn-ghost btn-sm" onClick={close}>{l('Cerrar detalle', 'Close report', '关闭详情')}</button>
+    </div>
+    <small>{execution}</small>
+    {!valid || query.isError ? <p role="alert">{l('No se pudo abrir esta ejecución.', 'Could not open this run.', '无法打开此执行记录。')}</p>
+      : run ? <ExecutionDetails key={run.id + filter} poolId={pool} run={run} initialFilter={filter} />
+      : <p role="status">{l('Consultando resultados…', 'Loading results…', '正在查询结果…')}</p>}
+  </section>;
 }
 
 export function OpeningHistory({ pool }: { pool: AutoOpenPool }) {

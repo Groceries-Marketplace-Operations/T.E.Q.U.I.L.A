@@ -1,3 +1,4 @@
+import { ContainFailure } from '../queue/contain-failure';
 import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { ConfigService } from '@nestjs/config';
 import { Injectable, Logger } from '@nestjs/common';
@@ -1640,6 +1641,7 @@ export class StoreEmergencyProcessor extends WorkerHost {
   }
 
   @OnWorkerEvent('failed')
+  @ContainFailure()
   async failed(job: Job<StoreEmergencyJobData> | undefined, error: Error) {
     if (!job) return;
     const message = sanitizeEmergencyMessage(error.message);

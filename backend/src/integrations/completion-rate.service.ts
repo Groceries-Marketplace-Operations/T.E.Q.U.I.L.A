@@ -1,3 +1,6 @@
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
+import { alertStalledOrders, preventiveSettings } from './cr-stalled-orders';
 import { Actor, changeHistory, recordChanges } from './brand-config-change';
 import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -7,7 +10,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { resolveCancellationDetail } from '../didi-order-webhooks/resolve-cancellation-detail';
 import { ListStoreCrHistoryDto } from './dto/list-store-cr-history.dto';
 import { UpdateCompletionRateDto } from './dto/update-completion-rate.dto';
-import { classifyOrder, evaluateRate, monitoringWindow } from './completion-rate.util';
+import { BRAND_CR_INTERVAL_MS, classifyOrder, evaluateRate, monitoringWindow, monitoringMinute } from './completion-rate.util';
 import { StoreCrService } from './store-cr.service';
 import { closureDestination } from './store-cr.util';
 
@@ -24,8 +27,16 @@ const brandSelect = {
 export class CompletionRateService {
   private readonly logger = new Logger(CompletionRateService.name);
   private ticking = false;
+  private closing = false;
+  private refreshing = false;
+  private brandRunning = false;
+  private completedBrandCut?: number;
+  private checkingStalls = false;
+  private notifying = false;
   constructor(private readonly prisma: PrismaService, private readonly config: ConfigService,
-    @Optional() private readonly storeCr?: StoreCrService) {}
+    @Optional() private readonly storeCr?: StoreCrService,
+    // Share the existing Redis client only for expiring alert deduplication keys.
+    @Optional() @InjectQueue('auto-open') private readonly queue?: Queue) {}
 
   private destination() {
     const base = this.config.get<string>('DCHAT_URL');
@@ -39,7 +50,7 @@ export class CompletionRateService {
 
   async list() {
     const brands = await this.prisma.brand.findMany({ where: { deletedAt: null }, select: brandSelect, orderBy: { brandName: 'asc' } });
-    return { dchatConfigured: !!this.destination(), closureDchatConfigured: !!closureDestination(this.config.get<string>('DCHAT_URL'), this.config.get<string>('DCHAT_STORE_CLOSURE_GROUP_ID')), brands: brands.map(({ application, ...brand }) => ({
+    return { preventive: preventiveSettings(this.config), dchatConfigured: !!this.destination(), closureDchatConfigured: !!closureDestination(this.config.get<string>('DCHAT_URL'), this.config.get<string>('DCHAT_STORE_CLOSURE_GROUP_ID')), brands: brands.map(({ application, ...brand }) => ({
       ...brand, application: application ? { appName: application.appName } : null,
       webhookReady: !!application && !application.deletedAt && !!application.orderWebhookCreatedAt && !!application.orderWebhookTokenHash && !application.orderWebhookDisabledAt,
     })) };
@@ -83,50 +94,107 @@ export class CompletionRateService {
   // them using the same DiDi order-detail endpoint as grocery_tools.
   private async resolveCancellations() {
     const brands = await this.prisma.brand.findMany({ where: { OR: [{ crAlertsEnabled: true }, { crAutoClosureEnabled: true }], deletedAt: null, applicationId: { not: null } }, select: { applicationId: true }, distinct: ['applicationId'] });
+    if (!brands.length) return;
+    const now = Date.now();
     const orders = await this.prisma.completionRateOrder.findMany({
-      where: { status: 170, applicationId: { in: brands.map(b => b.applicationId!) }, terminalTime: { gte: new Date(Date.now() - 26 * 60 * 60_000) } },
+      where: {
+        status: 170, applicationId: { in: brands.map(b => b.applicationId!) },
+        terminalTime: { gte: new Date(now - 26 * 60 * 60_000) },
+        // Fresh cancellations already got an immediate lookup on receipt. Back
+        // off unresolved provider codes rather than rotating them every minute.
+        OR: [
+          { terminalTime: { gte: new Date(now - 30 * 60_000) }, updatedAt: { lt: new Date(now - 2 * 60_000) } },
+          { updatedAt: { lt: new Date(now - 30 * 60_000) } },
+        ],
+      },
       orderBy: { updatedAt: 'asc' }, take: 20,
     });
     for (let offset = 0; offset < orders.length; offset += 5) {
-    await Promise.all(orders.slice(offset, offset + 5).map(async order => {
-      // Rotate unresolved orders so one provider failure cannot starve later ones.
-      await this.prisma.completionRateOrder.updateMany({ where: { id: order.id, status: order.status }, data: { updatedAt: new Date() } });
-      const app = await this.prisma.application.findFirst({ where: { id: order.applicationId, deletedAt: null, orderWebhookDisabledAt: null,
-        brands: { some: { OR: [{ crAlertsEnabled: true }, { crAutoClosureEnabled: true }], deletedAt: null } } } });
-      if (!app) return;
-      try {
-        await resolveCancellationDetail(this.prisma, this.config.getOrThrow('APP_SECRET_ENCRYPTION_KEY'), app, order);
-      } catch { this.logger.warn('Could not resolve cancellation source; it remains marked as unknown'); }
-    }));
+      await Promise.all(orders.slice(offset, offset + 5).map(async order => {
+        // Rotate unresolved orders so one provider failure cannot starve later ones.
+        const claim = await this.prisma.completionRateOrder.updateMany({
+          where: { id: order.id, status: order.status, updatedAt: order.updatedAt }, data: { updatedAt: new Date() },
+        });
+        if (!claim.count) return;
+        const app = await this.prisma.application.findFirst({ where: { id: order.applicationId, deletedAt: null, orderWebhookDisabledAt: null,
+          brands: { some: { OR: [{ crAlertsEnabled: true }, { crAutoClosureEnabled: true }], deletedAt: null } } } });
+        if (!app) return;
+        try {
+          await resolveCancellationDetail(this.prisma, this.config.getOrThrow('APP_SECRET_ENCRYPTION_KEY'), app, order);
+        } catch { this.logger.warn('Could not resolve cancellation source; it remains marked as unknown'); }
+      }));
     }
   }
 
+  // A slow provider lookup or D-Chat notification must never postpone a
+  // pending close. Stagger each independent, non-overlapping work stream.
   @Cron('0 * * * * *')
   async tick() {
     if (this.ticking) return;
     this.ticking = true;
     try {
-      const end = monitoringWindow(new Date());
-      if (end) {
-        await this.resolveCancellations();
-        const evaluations = await Promise.allSettled([this.evaluate(end), this.storeCr?.evaluate(end)]);
-        for (const evaluation of evaluations) {
-          if (evaluation.status === 'rejected') this.logger.error('A CR evaluation failed; next tick will retry');
-        }
-      }
-    } catch { this.logger.error('Completion rate monitoring failed; will retry on the next tick'); }
-    try {
-      await this.storeCr?.processPending();
-    } catch { this.logger.error('Store CR closure processing failed; will retry on the next tick'); }
-    try {
-      await this.deliver();
-      await this.storeCr?.notify();
-    } catch { this.logger.error('CR notification delivery failed; will retry on the next tick'); }
+      const now = new Date();
+      const end = monitoringWindow(now, 'store');
+      if (!end) return;
+      try { await this.storeCr?.evaluateRecent(now, end); }
+      catch { this.logger.warn('Recent cancellation check failed; full store reconciliation remains active'); }
+      await this.storeCr?.evaluate(end);
+    } catch { this.logger.error('Store CR reconciliation failed; will retry on the next tick'); }
     finally { this.ticking = false; }
   }
 
+  @Cron('8 * * * * *')
+  async dispatchClosures() {
+    if (this.closing) return;
+    this.closing = true;
+    try { await this.storeCr?.processPending(); }
+    catch { this.logger.error('Store CR closure processing failed; will retry on the next tick'); }
+    finally { this.closing = false; }
+  }
+
+  @Cron('18 * * * * *')
+  async refreshCancellations() {
+    if (this.refreshing || !monitoringWindow(new Date())) return;
+    this.refreshing = true;
+    try { await this.resolveCancellations(); }
+    catch { this.logger.warn('Could not refresh cancellation details; stores still use their recorded statuses'); }
+    finally { this.refreshing = false; }
+  }
+
+  @Cron('30 * * * * *')
+  async evaluateBrands() {
+    if (this.brandRunning) return;
+    this.brandRunning = true;
+    try {
+      const end = monitoringWindow(new Date());
+      if (end && +end !== this.completedBrandCut && await this.evaluate(end)) this.completedBrandCut = +end;
+    } catch { this.logger.warn('Brand CR evaluation failed; next tick will retry'); }
+    finally { this.brandRunning = false; }
+  }
+
+  @Cron('40 * * * * *')
+  async notify() {
+    if (this.notifying) return;
+    this.notifying = true;
+    try {
+      const work = await Promise.allSettled([this.storeCr?.notify(), this.deliver()]);
+      if (work.some(result => result.status === 'rejected')) this.logger.error('CR notification delivery failed; will retry on the next tick');
+    } finally { this.notifying = false; }
+  }
+
+  @Cron('50 */2 * * * *')
+  async checkStalledOrders() {
+    const url = this.destination();
+    if (!url || !this.queue || this.checkingStalls || !monitoringMinute(new Date())) return;
+    this.checkingStalls = true;
+    try { await alertStalledOrders(this.prisma, this.config, this.queue, url); }
+    catch { this.logger.warn('Preventive order alert failed; normal CR monitoring is independent'); }
+    finally { this.checkingStalls = false; }
+  }
+
   async evaluate(end: Date) {
-    const start = new Date(end.getTime() - 900_000);
+    const start = new Date(end.getTime() - BRAND_CR_INTERVAL_MS);
+    let complete = true;
     const brands = await this.prisma.brand.findMany({ where: { deletedAt: null, crAlertsEnabled: true,
       application: { deletedAt: null, orderWebhookCreatedAt: { not: null }, orderWebhookTokenHash: { not: null }, orderWebhookDisabledAt: null } },
       include: { shops: { where: { deletedAt: null }, select: { appShopId: true, shopId: true, name: true } } },
@@ -138,15 +206,18 @@ export class CompletionRateService {
         applicationId: brand.applicationId!, terminalTime: { gte: start, lt: end },
         OR: [{ appShopId: { in: brand.shops.map(s => s.appShopId) } }, { appShopId: null, didiShopId: { in: brand.shops.map(s => s.shopId) } }],
       } });
+      const appShops = new Map(brand.shops.map(s => [s.appShopId, s]));
+      const didiShops = new Map(brand.shops.map(s => [s.shopId, s]));
       let completed = 0, cancelled = 0, unknown = 0;
       const orderIds = { completed: [] as string[], cancelled: [] as string[], unknown: [] as string[] };
       const cancelledIds = orderIds.cancelled;
       const shops = new Map<string, { completed: number; cancelled: number }>();
       for (const order of orders) {
+        const shop = order.appShopId ? appShops.get(order.appShopId) : didiShops.get(order.didiShopId ?? '');
+        if (!shop || (order.didiShopId && order.didiShopId !== shop.shopId)) continue;
         const category = classifyOrder(order);
         if (category === 'unknown') { unknown++; orderIds.unknown.push(order.orderId); continue; }
         if (category === 'excluded') continue;
-        const shop = brand.shops.find(s => order.appShopId ? s.appShopId === order.appShopId : s.shopId === order.didiShopId)!;
         const key = `${shop.name ?? shop.appShopId} (${shop.appShopId})`;
         const counts = shops.get(key) ?? { completed: 0, cancelled: 0 };
         counts[category]++;
@@ -155,21 +226,25 @@ export class CompletionRateService {
         else { cancelled++; cancelledIds.push(order.orderId); }
       }
       const rate = evaluateRate(completed, cancelled, brand.crBaselineCancelRate, brand.crDeviationPoints, brand.crMinOrders);
-      // Do not issue a misleading alert while cancellation attribution is missing.
-      // Retry within the quarter-hour, then retain an explicit incomplete record.
-      if (unknown && Date.now() < end.getTime() + 14 * 60_000) continue;
-      const alert = rate.alert && unknown === 0;
+      // An unresolved cancellation can only be counted or excluded. It cannot
+      // undo an alert already justified by the known orders.
+      const alert = rate.alert;
+      if (unknown && !alert && Date.now() < end.getTime() + BRAND_CR_INTERVAL_MS - 60_000) {
+        complete = false;
+        continue;
+      }
       const shopText = [...shops].sort((a, b) => a[1].completed / (a[1].completed + a[1].cancelled) - b[1].completed / (b[1].completed + b[1].cancelled))
         .map(([name, c]) => `${name}: ${c.completed + c.cancelled} órdenes, CR ${(100 * c.completed / (c.completed + c.cancelled)).toFixed(2)}%`).join('\n');
-      const message = alert ? `⚠️ Incremento anormal en el Cancel Rate de ${brand.brandName} ⚠️\n\nCompletion Rate Actual: ${rate.completionRate}%\nCancel Rate Actual: ${(100 - rate.completionRate!).toFixed(2)}%\nÓrdenes calculadas: ${rate.total}\nVentana: ${start.toLocaleString('es-MX', { timeZone: 'America/Mexico_City' })} – ${end.toLocaleString('es-MX', { timeZone: 'America/Mexico_City' })} (CDMX)\n\nTiendas afectadas:\n${shopText}\n\nOrder IDs con cancelación:\n${cancelledIds.join('\n')}` : null;
+      const message = alert ? `⚠️ Incremento anormal en el Cancel Rate de ${brand.brandName} ⚠️\n\nCompletion Rate Actual: ${rate.completionRate}%\nCancel Rate Actual: ${(100 - rate.completionRate!).toFixed(2)}%\nÓrdenes calculadas: ${rate.total}\nPendientes fuera del cálculo: ${unknown}\nVentana: ${start.toLocaleString('es-MX', { timeZone: 'America/Mexico_City' })} – ${end.toLocaleString('es-MX', { timeZone: 'America/Mexico_City' })} (CDMX)\n\nTiendas afectadas:\n${shopText}\n\nOrder IDs con cancelación:\n${cancelledIds.join('\n')}` : null;
       try {
         await this.prisma.completionRateRun.create({ data: { brandId: brand.id, windowEnd: end, completed, cancelled, unknown, orderIds,
           completionRate: rate.completionRate, baseline: brand.crBaselineCancelRate, deviation: brand.crDeviationPoints, minOrders: brand.crMinOrders,
-          status: unknown ? 'incomplete' : alert ? 'pending' : rate.total < brand.crMinOrders ? 'insufficient_orders' : 'healthy', message } });
+          status: alert ? 'pending' : unknown ? 'incomplete' : rate.total < brand.crMinOrders ? 'insufficient_orders' : 'healthy', message } });
       } catch (error) {
         if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) throw error;
       }
     }
+    return complete;
   }
 
   async deliver() {

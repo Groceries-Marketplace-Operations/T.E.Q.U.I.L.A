@@ -5,6 +5,7 @@ import { encrypt } from '../src/common/crypto.util';
 import { CompletionRateOrderService, parseLifecycle } from '../src/didi-order-webhooks/completion-rate-order.service';
 import { CompletionRateService } from '../src/integrations/completion-rate.service';
 import { classifyOrder, evaluateRate, monitoringWindow } from '../src/integrations/completion-rate.util';
+import { StoreCrService } from '../src/integrations/store-cr.service';
 import { DidiOrderWebhooksService } from '../src/didi-order-webhooks/didi-order-webhooks.service';
 import { CANCELLATION_STATUSES } from '../src/didi-order-webhooks/order-status';
 
@@ -20,6 +21,66 @@ test('Mexico monitoring boundaries include 06:00 and 03:00 but exclude the overn
     assert.equal(!!monitoringWindow(new Date(`2026-10-28T${time}-06:00`)), active, time);
   }
   assert.equal(monitoringWindow(new Date('2026-10-28T13:07:44-06:00'))!.toISOString(), '2026-10-28T19:00:00.000Z');
+});
+
+test('store closure cuts every ten minutes keep the same opening, final cutoff and retry grace as brand alerts', () => {
+  const first = Date.parse('2026-12-21T06:00:00-06:00');
+  const last = Date.parse('2026-12-22T03:00:00-06:00');
+  for (const [scope, minutes, count] of [['store', 10, 127], ['brand', 15, 85]] as const) {
+    const ends = new Set<number>();
+    for (let now = first; now < first + 24 * 3_600_000; now += 60_000) {
+      const end = monitoringWindow(new Date(now), scope);
+      if (now >= last + 15 * 60_000) {
+        assert.equal(end, null);
+      } else {
+        assert.ok(end);
+        ends.add(end.getTime());
+      }
+    }
+    assert.deepEqual([...ends], Array.from({ length: count }, (_, i) => first + i * minutes * 60_000));
+    assert.equal(monitoringWindow(new Date(last + 14 * 60_000), scope)?.getTime(), last);
+  }
+});
+
+test('each tick uses independent store and brand cutoffs and still processes pending closures after evaluation failures', async t => {
+  const start = Date.parse('2026-12-21T13:00:00-06:00');
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const prisma = {
+    brand: { findMany: async () => [{ applicationId: 'app' }] },
+    completionRateOrder: { findMany: async () => [] },
+    storeCrClosure: { updateMany: async () => ({ count: 0 }), findMany: async () => [] },
+  };
+  const stores = new StoreCrService(prisma as never, new ConfigService());
+  const service = new CompletionRateService(prisma as never, new ConfigService(), stores);
+  const storeEnds: number[] = [], brandEnds: number[] = [];
+  t.mock.method(stores, 'evaluate', async (end: Date) => { storeEnds.push(end.getUTCMinutes()); });
+  t.mock.method(stores, 'evaluateRecent', async () => undefined);
+  t.mock.method(service, 'evaluate', async (end: Date) => {
+    brandEnds.push(end.getUTCMinutes());
+    if (end.getUTCMinutes() === 15) throw new Error('brand unavailable');
+  });
+  const pending = t.mock.method(prisma.storeCrClosure, 'findMany');
+  const refresh = t.mock.method(prisma.completionRateOrder, 'findMany');
+  refresh.mock.mockImplementationOnce(async () => { throw new Error('refresh unavailable'); });
+  for (const minute of [9, 10, 15, 20, 30]) {
+    t.mock.timers.setTime(start + minute * 60_000);
+    await service.tick();
+    await service.dispatchClosures();
+    await service.refreshCancellations();
+    await service.evaluateBrands();
+  }
+  assert.deepEqual(storeEnds, [0, 10, 10, 20, 30]);
+  assert.deepEqual(brandEnds, [0, 0, 15, 15, 30]);
+  assert.equal(refresh.mock.callCount(), 5);
+  assert.equal(pending.mock.callCount(), 5);
+  t.mock.timers.setTime(Date.parse('2026-12-22T03:15:00-06:00'));
+  await service.tick();
+  await service.dispatchClosures();
+  await service.refreshCancellations();
+  await service.evaluateBrands();
+  assert.equal(storeEnds.length, 5);
+  assert.equal(brandEnds.length, 5);
+  assert.equal(pending.mock.callCount(), 5);
 });
 
 test('CR uses completed plus eligible cancellations, exact threshold and minimum volume', () => {
@@ -213,7 +274,8 @@ test('a cancellation awaiting detail is excluded from the CR denominator', async
   assert.equal(created[0].cancelled, 6);
   assert.equal(created[0].unknown, 1);
   assert.equal(created[0].completionRate, 66.67);
-  assert.equal(created[0].status, 'incomplete');
+  assert.equal(created[0].status, 'pending', 'classified orders already exceed the alert threshold');
+  assert.match(created[0].message, /Pendientes fuera del cálculo: 1/);
   assert.deepEqual(created[0].orderIds.unknown, ['pending-detail']);
   assert.equal(created[0].orderIds.completed.length, 12);
   assert.equal(created[0].orderIds.cancelled.length, 6);

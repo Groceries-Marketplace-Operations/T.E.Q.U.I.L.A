@@ -11,6 +11,8 @@ import { existsSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { WebhookSenderService } from '../../webhooks/webhook-sender.service';
 
+import { poolTimeout } from '../../prisma/pool-control';
+
 const ERRORS_DIR = join(process.cwd(), 'uploads', 'errors');
 
 function getExceptionStatus(exception: unknown): number {
@@ -39,6 +41,7 @@ export function redactSensitiveRequestUrl(url: string): string {
 
 @Catch()
 export class GlobalErrorFilter implements ExceptionFilter {
+  private nextPoolAlert = 0;
   private readonly logger = new Logger(GlobalErrorFilter.name);
 
   constructor(private webhookSender: WebhookSenderService) {}
@@ -50,6 +53,18 @@ export class GlobalErrorFilter implements ExceptionFilter {
 
     const status = getExceptionStatus(exception);
     const safeUrl = redactSensitiveRequestUrl(req.url);
+
+    // Don't multiply pool exhaustion by writing files and querying alert targets per error.
+    if (poolTimeout(exception)) {
+      res.status(503).json({ statusCode: 503, message: 'Database temporarily busy' });
+      if (Date.now() >= this.nextPoolAlert) {
+        this.nextPoolAlert = Date.now() + 60_000;
+        this.logger.error('Prisma connection timeout P2024. Check the database panel.');
+        void this.webhookSender.sendAlert({ text: '⚠️ Tequila · Prisma P2024. Revisa las conexiones en el panel del sistema.' })
+          .catch(() => this.logger.warn('Database saturation alert could not be delivered'));
+      }
+      return;
+    }
 
     // Let the default handler deal with 4xx — only alert on server errors
     if (status < 500) {

@@ -7,7 +7,7 @@ import { intlLocaleForLang, useLang, useT } from '../../i18n';
 import type { AutoOpenCapabilities, AutoOpenPool, Webhook, Brand, Country } from '../../types';
 import AutoOpenPoolStoresExplorer from './AutoOpenPoolStoresExplorer';
 import './auto-open.css';
-import { LastOpening, OpenGuide, OpeningHistory } from './AutoOpenResults';
+import { LastOpening, LinkedOpeningReport, OpenGuide, OpeningHistory } from './AutoOpenResults';
 
 type ApiErr = { response?: { data?: { message?: string | string[] } } };
 function errMsg(e: unknown) {
@@ -491,6 +491,7 @@ export default function IntegrationsPage() {
               : t('pages.integrations.poolStores.checkingCapabilities')}
         </div>
 
+        <LinkedOpeningReport />
         <OpenGuide hasCR />
         {!isLoading && pools.length > 0 && (
           <div className="auto-open-overview" aria-label={t('pages.integrations.poolStores.overviewLabel')}>

@@ -22,7 +22,9 @@ export function storeCrDecision(completed: number, cancelled: number, unknown: n
   const cr = total ? 100 * completed / total : null;
   const streak = consecutiveLimit > 0 && consecutiveCount >= consecutiveLimit;
   const lowCr = total >= minimum && cr !== null && cr < threshold;
-  const reason = unknown ? 'incomplete' : streak || lowCr ? 'closure_requested'
+  // An unresolved cancellation is not evidence for or against a confirmed closure.
+  const reason = streak || lowCr ? 'closure_requested'
+    : unknown > 0 ? 'incomplete'
     : total < minimum ? 'insufficient_orders' : 'healthy';
   return { cr, reason };
 }

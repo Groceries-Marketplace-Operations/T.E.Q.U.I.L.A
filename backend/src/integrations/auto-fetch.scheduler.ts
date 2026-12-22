@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
-import { PrismaService } from '../prisma/prisma.service';
+import { JobPrismaService } from '../prisma/prisma.service';
 import { nextDailyRun, nextDailyRunFromTimes } from './auto-fetch-time.util';
 
 @Injectable()
@@ -10,7 +10,7 @@ export class AutoFetchScheduler {
   private readonly logger = new Logger(AutoFetchScheduler.name);
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: JobPrismaService,
     @InjectQueue('auto-fetch') private readonly queue: Queue,
   ) {}
 

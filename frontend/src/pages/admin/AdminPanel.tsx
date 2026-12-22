@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { DatabasePools } from './DatabasePools';
 import { adminApi } from '../../api';
 import { useT } from '../../i18n';
 import Topbar from '../../components/layout/Topbar';
@@ -182,6 +183,7 @@ export default function AdminPanel() {
       {/* ── Queue Status ─────────────────────────────────────── */}
       {tab === 'queues' && (
         <div>
+          <DatabasePools />
           {queueQuery.isLoading && <div style={{ color: 'var(--muted)' }}>{t('common.loading')}</div>}
           {queueQuery.isError && <div style={{ color: 'var(--danger)' }}>Error loading queue status.</div>}
           {queues && (

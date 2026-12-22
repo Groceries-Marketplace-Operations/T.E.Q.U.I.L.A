@@ -163,6 +163,7 @@ export default function StoreCrHistory({ brandId, view }: { brandId: string; vie
       {view !== 'alerts' && <input type="search" placeholder="Buscar tienda o ID" aria-label="Buscar tienda o ID" maxLength={200} value={input} onChange={e => setInput(e.target.value)} />}
     </div>
     <p>CR = completadas ÷ (completadas + cancelaciones computables). Las pendientes de clasificación quedan fuera del cálculo.</p>
+    {view === 'decisions' && <p>El historial muestra tiendas con actividad y cambios en la evaluación. Los cortes sin cambios no repiten la misma fila.</p>}
     {query.isPending && <p>Cargando historial…</p>}
     {query.isError && <p role="alert">No fue posible cargar el historial. <button className="btn btn-ghost" onClick={() => query.refetch()}>Reintentar</button></p>}
     {rows?.length === 0 && <p className="cr-empty">{search ? 'Sin coincidencias en estos registros.' : 'Aún no hay registros para esta marca.'}</p>}

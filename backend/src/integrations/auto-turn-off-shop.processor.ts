@@ -1,9 +1,10 @@
+import { ContainFailure } from '../queue/contain-failure';
 import { InjectQueue, OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { ConfigService } from '@nestjs/config';
 import { Injectable, Logger } from '@nestjs/common';
 import { Job, Queue } from 'bullmq';
 import { Prisma } from '@prisma/client';
-import { PrismaService } from '../prisma/prisma.service';
+import { JobPrismaService } from '../prisma/prisma.service';
 import { catalogMutationResourceKey, OperationalLeaseService } from '../prisma/operational-lease.service';
 import { WebhookSenderService } from '../webhooks/webhook-sender.service';
 import { decrypt } from '../common/crypto.util';
@@ -62,7 +63,7 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
   private readonly maxPerApplication = 6;
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: JobPrismaService,
     private readonly config: ConfigService,
     private readonly webhooks: WebhookSenderService,
     private readonly operationalLeases: OperationalLeaseService,
@@ -387,6 +388,7 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
   }
 
   @OnWorkerEvent('failed')
+  @ContainFailure()
   async onFailed(job: Job<WorkerJobData> | undefined, error: Error) {
     if (!job) return;
     if (job.data.phase === 'advance') {

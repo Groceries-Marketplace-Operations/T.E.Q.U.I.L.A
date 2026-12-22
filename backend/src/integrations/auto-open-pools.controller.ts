@@ -1,6 +1,6 @@
 import { ListAutoOpenResultsDto } from './dto/list-auto-open-results.dto';
 import {
-  Body, Controller, Delete, Get, Param, ParseIntPipe, ParseUUIDPipe,
+  Body, Controller, Delete, Get, Header, Param, ParseIntPipe, ParseUUIDPipe, StreamableFile,
   Patch, Post, Query, DefaultValuePipe, UseGuards,
 } from '@nestjs/common';
 import { AccountRole } from '@prisma/client';
@@ -68,6 +68,30 @@ export class AutoOpenPoolsController {
     @Query('limit', new DefaultValuePipe(20), ParseIntPipe) limit: number,
   ) {
     return this.svc.listExecutions(id, page, limit);
+  }
+
+  @Get('pools/:id/executions/:executionId')
+  @Roles(AccountRole.admin, AccountRole.super_admin)
+  getExecution(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('executionId', ParseUUIDPipe) executionId: string,
+  ) {
+    return this.svc.getExecution(id, executionId);
+  }
+
+  @Get('pools/:id/executions/:executionId/results.xlsx')
+  @Header('Cache-Control', 'no-store')
+  @Roles(AccountRole.admin, AccountRole.super_admin)
+  async exportResults(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('executionId', ParseUUIDPipe) executionId: string,
+    @Query() query: ListAutoOpenResultsDto,
+  ) {
+    const data = await this.svc.exportResults(id, executionId, query);
+    return new StreamableFile(data, {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      disposition: 'attachment; filename="Auto-Open-' + executionId + '.xlsx"',
+    });
   }
 
   @Get('pools/:id/executions/:executionId/results')

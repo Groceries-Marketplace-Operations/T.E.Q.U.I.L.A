@@ -16,6 +16,11 @@ import { AdminService } from './admin.service';
 export class AdminController {
   constructor(private svc: AdminService) {}
 
+  @Get('connection-pools')
+  connectionPools() {
+    return this.svc.connectionPools();
+  }
+
   @Get('queue-status')
   queueStatus() {
     return this.svc.getQueueStatus();

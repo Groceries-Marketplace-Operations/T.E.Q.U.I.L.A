@@ -1,4 +1,5 @@
-﻿import { Module } from '@nestjs/common';
+import { useJobsPool } from '../prisma/prisma.service';
+import { Module } from '@nestjs/common';
 import { BullModule } from '@nestjs/bullmq';
 import { SftpApiController } from './sftp-api.controller';
 import { SftpApiService } from './sftp-api.service';
@@ -8,6 +9,6 @@ import { SftpApiStockLimiter } from './sftp-api-stock-limiter';
 @Module({
   imports: [BullModule.registerQueue({ name: 'sftp-api' })],
   controllers: [SftpApiController],
-  providers: [SftpApiService, SftpApiScheduler, SftpApiProcessor, SftpApiStockLimiter],
+  providers: [useJobsPool, SftpApiService, SftpApiScheduler, SftpApiProcessor, SftpApiStockLimiter],
 })
 export class SftpApiModule {}

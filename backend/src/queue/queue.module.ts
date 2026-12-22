@@ -1,3 +1,4 @@
+import { useJobsPool } from '../prisma/prisma.service';
 import { BullModule } from '@nestjs/bullmq';
 import { Module, OnModuleInit } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
@@ -43,7 +44,7 @@ const handlerJobOptions = (jobId: string, name: string) =>
     WebhooksModule,
     FileIntegrationsModule,
   ],
-  providers: [HandlerProcessor],
+  providers: [useJobsPool, HandlerProcessor],
 })
 export class QueueModule implements OnModuleInit {
   constructor(

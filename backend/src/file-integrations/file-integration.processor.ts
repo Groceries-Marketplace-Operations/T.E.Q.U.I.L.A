@@ -1,3 +1,5 @@
+import { retryPoolWait } from '../prisma/pool-control';
+import { ContainFailure } from '../queue/contain-failure';
 import { assertStockLayoutVerified } from './stock-layout.util';
 import { assertStockTargetsInSource, resolveStockSource } from './stock-source.util';
 import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
@@ -1038,11 +1040,13 @@ export class FileIntegrationProcessor extends WorkerHost {
   }
 
   @OnWorkerEvent('failed')
+  @ContainFailure()
   async failed(job: Job<{ executionId: string }> | undefined, error: Error) {
-    if (!job?.data.executionId) return;
-    await this.prisma.fileIntegrationExecution.updateMany({
-      where: { id: job.data.executionId, status: { in: ['pending', 'running'] } },
+    const id = job?.data.executionId;
+    if (!id) return;
+    await retryPoolWait(() => this.prisma.fileIntegrationExecution.updateMany({
+      where: { id, status: { in: ['pending', 'running'] } },
       data: { status: 'failed', finishedAt: new Date(), errorMessage: this.safeError(error), currentFile: null },
-    });
+    }));
   }
 }

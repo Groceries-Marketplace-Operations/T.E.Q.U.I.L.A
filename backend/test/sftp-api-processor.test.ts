@@ -351,6 +351,25 @@ test('full sends signed menu+stock and stores exact encrypted body and redacted 
     assert.match(h.uploads[0].sentAtMx, /America\/Mexico_City/);
   } finally { mock.restoreAll(); }
 });
+test('P2024 between batches resumes only the pending stock batch without repeating the first', async () => {
+  const h = harness('delta', { content: Array.from({ length: 2001 }, (_, i) => `${i}||||||${i}`).join('\n') });
+  let failures = 0;
+  mock.method(h.prisma.sftpApiRun, 'count', async () => {
+    if (h.posts.length === 1 && failures === 0) {
+      failures++;
+      throw Object.assign(new Error('busy'), { code: 'P2024' });
+    }
+    return Number(h.run.status === 'running');
+  });
+  try {
+    await h.processor.process({ data: { runId: 'run' } } as any);
+    assert.equal(failures, 1);
+    assert.equal(h.run.status, 'succeeded');
+    assert.deepEqual(h.posts.map(p => p.stock_list.length), [2000, 1]);
+    assert.equal(h.uploads.length, 2);
+  } finally { mock.restoreAll(); }
+});
+
 test('delta submits only stock_list and chunks 2001 items into 2000+1', async () => {
   const h = harness('delta', { content: Array.from({ length: 2001 }, (_, i) => `${i}||||||${i}`).join('\n') });
   try {

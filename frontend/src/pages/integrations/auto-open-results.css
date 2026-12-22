@@ -150,3 +150,8 @@
 .auto-open-page .auto-open-history-action { color: var(--orange-dark); font-weight: 650; }
 .auto-open-page .auto-open-pool-expand { border: 0; }
 .auto-open-page .ao-results { padding-bottom: 10px; }
+.auto-open-page .ao-linked { padding: 18px; margin-bottom: 16px; overflow-wrap: anywhere; }
+.ao-linked > small, .ao-export small { color: var(--text-muted); }
+.ao-linked > small { display: block; margin-bottom: 12px; }
+.ao-export { margin: 8px 0 12px; }
+.ao-results details.ao-warning summary { cursor: pointer; font-weight: 600; }

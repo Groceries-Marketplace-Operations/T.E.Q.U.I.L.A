@@ -23,7 +23,8 @@ export class SftpApiStockLimiter {
     while (true) {
       await ensureRunning();
       if (await redis.runCommand('sftpStockAcquire', [key, owner, 120_000])) break;
-      await this.wait(1000);
+      // Recheck before each claim and before sending. Avoid 60 SQL polls per cooldown.
+      await this.wait(5000);
     }
     return async () => {
       // Keep the cooldown after completion, including failures. Never release a
