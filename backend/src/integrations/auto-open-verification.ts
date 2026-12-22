@@ -4,7 +4,7 @@ import { DIDI_BASE, fetchWithEndpointContext, parseJsonKeepingIds } from '../que
 export type OpeningShop = { shopId: string; appShopId: string; name?: string | null };
 export type OpeningOutcome = 'pending' | 'opened' | 'closed' | 'failed' | 'unverified' | 'emergency' | 'cr' | 'configuration' | 'simulation';
 export type OpeningReason = 'pending' | 'verify_auth' | 'biz_open' | 'biz_closed' | 'auth' | 'request' | 'no_ack' | 'identity'
-  | 'detail' | 'unknown_status' | 'emergency' | 'cr' | 'configuration' | 'simulation';
+  | 'detail' | 'unknown_status' | 'emergency' | 'cr' | 'configuration' | 'simulation' | 'guard' | 'auth_cooldown';
 export interface OpeningEvidence {
   outcome: OpeningOutcome;
   reason: OpeningReason;
@@ -33,6 +33,11 @@ export function openingFailure(error: unknown, stage: 'auth' | 'guard' | 'write'
   const code = error instanceof OpeningRejected ? error.message
     : error instanceof Error ? /errno=(-?\d{1,12})\b/.exec(error.message)?.[1] : undefined;
   if (stage === 'auth') return { outcome: 'failed', reason: 'auth', code };
+  if (stage === 'guard') {
+    const localCode = (error as { code?: unknown } | null)?.code;
+    return { outcome: 'failed', reason: 'guard',
+      code: typeof localCode === 'string' && /^P\d{4}$/.test(localCode) ? localCode : undefined };
+  }
   if (stage === 'write' && !(error instanceof OpeningRejected)) {
     return { outcome: 'unverified', reason: 'no_ack', code };
   }

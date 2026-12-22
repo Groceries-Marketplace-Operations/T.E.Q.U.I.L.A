@@ -1,9 +1,10 @@
+import { ContainFailure } from '../queue/contain-failure';
 import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 import { KaType, Prisma } from '@prisma/client';
 import { CatalogSyncService } from '../catalog/catalog-sync.service';
-import { PrismaService } from '../prisma/prisma.service';
+import { JobPrismaService } from '../prisma/prisma.service';
 
 interface FetchLog {
   brandId: string;
@@ -23,7 +24,7 @@ export class AutoFetchProcessor extends WorkerHost {
   private readonly logger = new Logger(AutoFetchProcessor.name);
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: JobPrismaService,
     private readonly catalog: CatalogSyncService,
   ) { super(); }
 
@@ -217,6 +218,7 @@ export class AutoFetchProcessor extends WorkerHost {
   }
 
   @OnWorkerEvent('failed')
+  @ContainFailure()
   async failed(job: Job<{ executionId: string }> | undefined, error: Error) {
     if (!job?.data.executionId) return;
     await this.prisma.autoFetchExecution.updateMany({

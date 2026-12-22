@@ -1,3 +1,4 @@
+import { ContainFailure } from '../queue/contain-failure';
 import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -767,6 +768,7 @@ export class OfferMenuUploadProcessor extends WorkerHost {
   }
 
   @OnWorkerEvent('failed')
+  @ContainFailure()
   async onFailed(job: Job<{ executionId: string }> | undefined, error: Error) {
     if (!job?.data.executionId) return;
     await this.prisma.offerMenuUploadExecution.updateMany({

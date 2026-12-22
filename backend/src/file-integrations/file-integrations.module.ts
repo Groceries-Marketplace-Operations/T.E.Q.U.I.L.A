@@ -1,3 +1,4 @@
+import { useJobsPool } from '../prisma/prisma.service';
 import { StockLayoutPreviewService } from './stock-layout-preview.service';
 import { BullModule } from '@nestjs/bullmq';
 import { Module } from '@nestjs/common';
@@ -57,6 +58,7 @@ import { SftpProcessingRetentionService } from './sftp-processing-retention.serv
   ],
   controllers: [FileIntegrationsController, PromotionApiController, PromoManagerAccessController, PromoManagerProxyController, BrandPromotionsController, TargetedMenuController, MenuCopyController, OfferMenuUploadController, MassiveRtboController, DidiStoreBindingsController, UpcActivityPriceController],
   providers: [
+    useJobsPool,
     PromoManagerPermissionGuard,
     FileIntegrationsService,
     StockControlItemService,

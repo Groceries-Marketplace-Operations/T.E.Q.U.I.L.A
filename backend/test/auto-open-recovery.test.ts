@@ -58,3 +58,31 @@ test('startup recovery requeues unfinished brand checkpoints after a restart', a
   assert.equal(jobs[0].options.jobId, 'auto-open-brand-run-1');
   assert.equal(reconciled, execution.id);
 });
+
+test('periodic recovery notifies on stale heartbeats, isolates a failed country and respects an active worker', async () => {
+  const old = new Date(Date.now() - 20 * 60_000);
+  const now = new Date();
+  const observed: string[] = [];
+  const notified: string[] = [];
+  const prisma = {
+    autoOpenExecution: { findMany: async () => [
+      { id: 'MX', status: 'running', heartbeatAt: old,
+        brandRuns: [{ id: 'oxxo', status: 'running', updatedAt: old }] },
+      { id: 'CO', status: 'running', heartbeatAt: now,
+        brandRuns: [{ id: 'pasteur', status: 'done', updatedAt: now }] },
+    ] },
+    autoOpenBrandExecution: { findMany: async () => [] },
+  };
+  const processor = {
+    sendStaleNotification: async (id: string) => { notified.push(id); },
+    reconcileExecution: async (id: string) => {
+      observed.push(id);
+      if (id === 'MX') throw Error('temporary DB failure');
+    },
+  };
+  const queue = { getJob: async () => ({ getState: async () => 'active' }) };
+  const recovery = new AutoOpenRecoveryService(prisma as never, processor as never, queue as never);
+  await recovery.recoverStaleExecutions();
+  assert.deepEqual(observed, ['MX', 'CO']);
+  assert.deepEqual(notified, ['MX']);
+});

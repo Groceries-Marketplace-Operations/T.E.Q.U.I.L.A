@@ -41,70 +41,77 @@ export class AutoOpenRecoveryService implements OnModuleInit {
       const cutoff = new Date(Date.now() - STALE_AFTER_MS);
 
       for (const execution of executions) {
-        if (execution.status === AutoOpenStatus.pending) {
-          await this.ensureJob(
-            'prepare-pool',
-            { executionId: execution.id },
-            `auto-open-prepare-${execution.id}`,
-          );
-          continue;
-        }
-
-        if (!execution.brandRuns.length) {
-          const rootJob = await this.queue.getJob(`auto-open-prepare-${execution.id}`);
-          const rootState = rootJob ? await rootJob.getState() : 'missing';
-          const stale = reason === 'startup'
-            || (!ACTIVE_QUEUE_STATES.has(rootState)
-              && (execution.heartbeatAt ?? execution.startedAt ?? execution.createdAt) < cutoff);
-          if (stale) {
-            const message = reason === 'startup'
-              ? 'Interrupted by service restart before brand checkpoints were created'
-              : 'Auto Open execution lost its queue job before brand checkpoints were created';
-            await this.prisma.autoOpenExecution.updateMany({
-              where: { id: execution.id, status: AutoOpenStatus.running },
-              data: {
-                status: AutoOpenStatus.failed,
-                finishedAt: new Date(),
-                heartbeatAt: new Date(),
-                errorMessage: message,
-                logs: { error: message, recovery: reason },
-              },
-            });
-            this.logger.warn(`Closed orphan Auto Open execution ${execution.id}: ${message}`);
+        try {
+          if (execution.status === AutoOpenStatus.pending) {
+            await this.ensureJob(
+              'prepare-pool',
+              { executionId: execution.id },
+              `auto-open-prepare-${execution.id}`,
+            );
+            continue;
           }
-          continue;
-        }
 
-        for (const run of execution.brandRuns) {
-          if (run.status === AutoOpenStatus.running) {
-            const jobId = `auto-open-brand-${run.id}`;
-            const existing = await this.queue.getJob(jobId);
-            const state = existing ? await existing.getState() : 'missing';
-            const stale = reason === 'startup' || (!ACTIVE_QUEUE_STATES.has(state) && run.updatedAt < cutoff);
+          if (!execution.brandRuns.length) {
+            const rootJob = await this.queue.getJob(`auto-open-prepare-${execution.id}`);
+            const rootState = rootJob ? await rootJob.getState() : 'missing';
+            const stale = !ACTIVE_QUEUE_STATES.has(rootState) && (reason === 'startup'
+              || (execution.heartbeatAt ?? execution.startedAt ?? execution.createdAt) < cutoff);
             if (stale) {
-              await this.prisma.autoOpenBrandExecution.updateMany({
-                where: { id: run.id, status: AutoOpenStatus.running },
+              const message = reason === 'startup'
+                ? 'Interrupted by service restart before brand checkpoints were created'
+                : 'Auto Open execution lost its queue job before brand checkpoints were created';
+              await this.prisma.autoOpenExecution.updateMany({
+                where: { id: execution.id, status: AutoOpenStatus.running },
                 data: {
-                  status: AutoOpenStatus.pending,
-                  errorMessage: `Recovered after ${reason === 'startup' ? 'service restart' : 'lost queue job'}`,
+                  status: AutoOpenStatus.failed,
+                  finishedAt: new Date(),
+                  heartbeatAt: new Date(),
+                  errorMessage: message,
+                  logs: { error: message, recovery: reason },
                 },
               });
+              this.logger.warn(`Closed orphan Auto Open execution ${execution.id}: ${message}`);
+            }
+            continue;
+          }
+
+          if ((execution.heartbeatAt ?? execution.startedAt ?? execution.createdAt) < cutoff) {
+            await this.processor.sendStaleNotification(execution.id);
+          }
+
+          for (const run of execution.brandRuns) {
+            if (run.status === AutoOpenStatus.running) {
+              const jobId = `auto-open-brand-${run.id}`;
+              const existing = await this.queue.getJob(jobId);
+              const state = existing ? await existing.getState() : 'missing';
+              const stale = !ACTIVE_QUEUE_STATES.has(state) && (reason === 'startup' || run.updatedAt < cutoff);
+              if (stale) {
+                await this.prisma.autoOpenBrandExecution.updateMany({
+                  where: { id: run.id, status: AutoOpenStatus.running, updatedAt: run.updatedAt },
+                  data: {
+                    status: AutoOpenStatus.pending,
+                    errorMessage: `Recovered after ${reason === 'startup' ? 'service restart' : 'lost queue job'}`,
+                  },
+                });
+              }
             }
           }
-        }
 
-        const pendingRuns = await this.prisma.autoOpenBrandExecution.findMany({
-          where: { executionId: execution.id, status: AutoOpenStatus.pending },
-          select: { id: true },
-        });
-        for (const run of pendingRuns) {
-          await this.ensureJob(
-            'run-brand',
-            { executionId: execution.id, brandRunId: run.id },
-            `auto-open-brand-${run.id}`,
-          );
+          const pendingRuns = await this.prisma.autoOpenBrandExecution.findMany({
+            where: { executionId: execution.id, status: AutoOpenStatus.pending },
+            select: { id: true },
+          });
+          for (const run of pendingRuns) {
+            await this.ensureJob(
+              'run-brand',
+              { executionId: execution.id, brandRunId: run.id },
+              `auto-open-brand-${run.id}`,
+            );
+          }
+          await this.processor.reconcileExecution(execution.id);
+        } catch {
+          this.logger.warn('Auto Open recovery will retry execution ' + execution.id);
         }
-        await this.processor.reconcileExecution(execution.id);
       }
     } catch (error) {
       this.logger.error(`Auto Open ${reason} reconciliation failed: ${(error as Error).message}`);

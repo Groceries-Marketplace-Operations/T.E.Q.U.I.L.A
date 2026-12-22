@@ -88,11 +88,14 @@ test('operational day rolls at 04:00 locally, not midnight, for MX, CO and CR', 
   assert.equal(operationalDay('CO', new Date('2026-10-29T09:00:00Z')).start.toISOString(), '2026-10-29T09:00:00.000Z');
 });
 
-test('static rule requires CR strictly below threshold and at least the minimum; unknown data never closes', () => {
+test('low CR closure requires confirmed volume and a rate strictly below the threshold', () => {
   assert.equal(storeCrDecision(1, 1, 0, 50, 3).reason, 'insufficient_orders');
   assert.equal(storeCrDecision(2, 2, 0, 50, 3).reason, 'healthy');
   assert.equal(storeCrDecision(3, 1, 0, 50, 3).reason, 'healthy');
-  assert.equal(storeCrDecision(0, 3, 1, 50, 3).reason, 'incomplete');
+  assert.equal(storeCrDecision(0, 3, 1, 50, 3).reason, 'closure_requested');
+  assert.equal(storeCrDecision(0, 2, 1, 50, 3).reason, 'incomplete');
+  assert.deepEqual(storeCrDecision(2, 2, 1, 50, 3), { cr: 50, reason: 'incomplete' });
+  assert.deepEqual(storeCrDecision(0, 0, 3, 50, 3), { cr: null, reason: 'incomplete' });
   assert.equal(storeCrDecision(0, 0, 0, 50, 3).cr, null);
   assert.equal(storeCrDecision(0, 1, 0, 0, 1).reason, 'healthy');
 });
@@ -145,7 +148,7 @@ test('only the latest consecutive valid cancellations can override healthy CR, i
   assert.equal(storeCrDecision(0, 3, 0, 60, 5, 3, 3).reason, 'closure_requested');
   assert.equal(storeCrDecision(3, 2, 0, 60, 3, 2, 3).reason, 'healthy');
   assert.equal(storeCrDecision(2, 2, 0, 60, 4, 0, 3).reason, 'closure_requested');
-  assert.equal(storeCrDecision(11, 4, 1, 60, 3, 4, 3).reason, 'incomplete');
+  assert.equal(storeCrDecision(11, 4, 1, 60, 3, 4, 3).reason, 'closure_requested');
   for (const status of [600, 901, 170]) {
     orders[2].status = status;
     assert.equal(summarizeStoreOrders(orders).consecutiveCount, 2);
@@ -272,7 +275,37 @@ test('a failed DB commit after provider acceptance records an uncertain outcome'
   } finally { global.fetch = originalFetch; restore(); }
 });
 
-test('configuration disabled, CR recovered, unresolved orders or a changed operational day prevents a provider write', async () => {
+test('closure revalidation ignores pending orders in CR and never joins streaks across one', async () => {
+  const restore = clock(), originalFetch = global.fetch;
+  try {
+    for (const { statuses, expected, streak } of [
+      // Latest first. An unresolved order cannot veto an independently confirmed low CR.
+      { statuses: [170, ...Array(9).fill(922), ...Array(4).fill(160)], expected: 'closed', streak: 0 },
+      { statuses: [922, 922, 922, 922, 170], expected: 'closed', streak: 4 },
+      { statuses: [922, 922, 170, 922, 922], expected: 'suppressed', streak: 2 },
+    ]) {
+      const h = harness();
+      h.brand.crAutoClosureThreshold = 65;
+      h.brand.crAutoClosureMinOrders = 10;
+      h.brand.crAutoClosureConsecutiveCancellations = 4;
+      const orders = statuses.map((status, i) => ({
+        orderId: String(i), status, createdTime: null, terminalTime: new Date(+NOW - (i + 1) * 60_000),
+      }));
+      assert.equal(summarizeStoreOrders(orders).consecutiveCount, streak);
+      h.setOrders(orders);
+      global.fetch = fakeDidi(h);
+      await h.service.close('closure');
+      assert.equal(h.row.status, expected);
+      assert.equal(h.writes.length, expected === 'closed' ? 1 : 0);
+      if (expected === 'closed') {
+        assert.deepEqual(h.row.orderIds.unknown, [String(statuses.indexOf(170))]);
+        assert.equal(h.row.completed + h.row.cancelled, statuses.length - 1);
+      }
+    }
+  } finally { global.fetch = originalFetch; restore(); }
+});
+
+test('disabled configuration, recovered CR, only unresolved orders or a changed day prevents a provider write', async () => {
   const restore = clock(), originalFetch = global.fetch;
   try {
     for (const kind of ['disabled', 'recovered', 'incomplete', 'new-day']) {
@@ -364,6 +397,7 @@ test('evaluation is per store over the operational day, isolated to the applicat
   const restore = clock();
   const shops = [{ id: 'good', shopId: '1', appShopId: 's1', name: 'Good' }, { id: 'bad', shopId: '2', appShopId: 's2', name: 'Bad' }];
   const brand = { id: 'brand', brandName: 'Brand', country: 'MX', applicationId: 'app', crAutoClosureThreshold: 50, crAutoClosureMinOrders: 20, crAutoClosureConsecutiveCancellations: 3, shops };
+  shops.push({ id: 'empty', shopId: '3', appShopId: 's3', name: 'Empty' });
   const decisions: any[] = [], closures: any[] = [];
   let query: any;
   const prisma: any = {
@@ -374,10 +408,11 @@ test('evaluation is per store over the operational day, isolated to the applicat
       return [
         ...Array.from({ length: 3 }, (_, i) => ({ orderId: String(i), appShopId: 's1', status: 600 })),
         ...streakOrders().map(order => ({ ...order, appShopId: 's2' })),
+        { orderId: 'pending', appShopId: 's2', status: 170, terminalTime: new Date(+NOW - 30 * 60_000) },
       ];
     } },
-    storeCrDecision: { findMany: async ({ where }: any) => decisions.filter(d => +d.windowEnd === +where.windowEnd), create: async ({ data }: any) => decisions.push(data) },
-    storeCrClosure: { findUnique: async ({ where }: any) => closures.find(c => c.shopId === where.shopId_operationalStart.shopId) ?? null, create: async ({ data }: any) => closures.push(data) },
+    storeCrDecision: { createMany: async ({ data }: any) => decisions.push(...data), create: async ({ data }: any) => decisions.push(data) },
+    storeCrClosure: { findMany: async () => closures, findUnique: async ({ where }: any) => closures.find(c => c.shopId === where.shopId_operationalStart.shopId) ?? null, create: async ({ data }: any) => closures.push(data) },
   };
   prisma.$transaction = (fn: any) => fn(prisma);
   try {
@@ -385,15 +420,20 @@ test('evaluation is per store over the operational day, isolated to the applicat
     await service.evaluate(NOW);
     await service.evaluate(NOW);
     await service.evaluate(new Date(NOW.getTime() + 900_000));
-    assert.equal(decisions.length, 4);
+    assert.equal(decisions.length, 3);
+    assert.equal(decisions.some(row => row.shopId === 'empty'), false);
+    assert.equal(decisions.filter(row => row.shopId === 'good').length, 1, 'unchanged history is compacted');
     assert.equal(closures.length, 1);
     assert.equal(closures[0].shopId, 'bad');
     assert.equal(closures[0].completionRate.toFixed(2), '73.33');
     assert.equal(closures[0].consecutiveCount, 4);
     assert.equal(closures[0].consecutiveLimit, 3);
-    assert.deepEqual(closures[0].orderIds, decisions[1].orderIds);
-    assert.equal(decisions[0].reason, 'insufficient_orders');
-    assert.equal(decisions[3].reason, 'already_requested_today');
+    assert.deepEqual(closures[0].orderIds, decisions[0].orderIds);
+    assert.equal(decisions[0].reason, 'closure_requested');
+    assert.equal(decisions[0].unknown, 1);
+    assert.deepEqual(closures[0].orderIds.unknown, ['pending']);
+    assert.equal(decisions[1].reason, 'insufficient_orders');
+    assert.equal(decisions[2].reason, 'already_requested_today');
     assert.equal(query.where.applicationId, 'app');
     assert.equal(query.where.terminalTime.gte.toISOString(), '2026-10-29T10:00:00.000Z');
     assert.ok(query.where.terminalTime.lt, 'half-open window does not count boundary orders twice');

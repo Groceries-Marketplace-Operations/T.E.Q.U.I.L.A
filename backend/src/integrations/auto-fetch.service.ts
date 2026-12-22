@@ -2,7 +2,7 @@ import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleIni
 import { InjectQueue } from '@nestjs/bullmq';
 import { AutoFetchKind, Country, KaType } from '@prisma/client';
 import { Queue } from 'bullmq';
-import { PrismaService } from '../prisma/prisma.service';
+import { JobPrismaService } from '../prisma/prisma.service';
 import { UpdateAutoFetchPoolDto } from './dto/update-auto-fetch-pool.dto';
 import { nextDailyRun, nextDailyRunFromTimes, timezoneForCountry } from './auto-fetch-time.util';
 
@@ -11,7 +11,7 @@ export class AutoFetchService implements OnModuleInit {
   private readonly logger = new Logger(AutoFetchService.name);
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: JobPrismaService,
     @InjectQueue('auto-fetch') private readonly queue: Queue,
   ) {}
 

@@ -1,3 +1,4 @@
+import { OpenCrPrismaService, PrismaService } from '../prisma/prisma.service';
 import { Module } from '@nestjs/common';
 import { CompletionRateController } from './completion-rate.controller';
 import { CompletionRateService } from './completion-rate.service';
@@ -56,6 +57,7 @@ import { NetoAutomationService } from './neto-automation.service';
   ],
   controllers: [CompletionRateController, AutoTurnOffController, AutoFetchController, StoreEmergencyController, ForcedOpenController, AutoOpenPoolsController, NetoAutomationController],
   providers: [
+    { provide: PrismaService, useExisting: OpenCrPrismaService },
     StoreCrService,
     CompletionRateService,
     AutoTurnOffService,

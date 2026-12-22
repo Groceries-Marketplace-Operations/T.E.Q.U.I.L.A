@@ -1,3 +1,4 @@
+import { ContainFailure } from '../queue/contain-failure';
 import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { ConfigService } from '@nestjs/config';
 import { Injectable, Logger } from '@nestjs/common';
@@ -121,6 +122,7 @@ export class ForcedOpenProcessor extends WorkerHost {
   }
 
   @OnWorkerEvent('failed')
+  @ContainFailure()
   async onFailed(job: Job<{ operationId: string }> | undefined, error: Error) {
     if (job) await this.fail(job.data.operationId, error.message);
   }

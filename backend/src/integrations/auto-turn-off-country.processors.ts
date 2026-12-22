@@ -1,3 +1,4 @@
+import { ContainFailure } from '../queue/contain-failure';
 import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Job } from 'bullmq';
 import { AutoTurnOffCoordinator } from './auto-turn-off.processor';
@@ -19,6 +20,7 @@ export class AutoTurnOffMexicoProcessor extends CountryCoordinatorProcessor {
   constructor(coordinator: AutoTurnOffCoordinator) { super(coordinator); }
 
   @OnWorkerEvent('failed')
+  @ContainFailure()
   failed(job: Job<{ executionId: string }> | undefined, error: Error) { return this.handleFailure(job, error); }
 }
 
@@ -27,6 +29,7 @@ export class AutoTurnOffColombiaProcessor extends CountryCoordinatorProcessor {
   constructor(coordinator: AutoTurnOffCoordinator) { super(coordinator); }
 
   @OnWorkerEvent('failed')
+  @ContainFailure()
   failed(job: Job<{ executionId: string }> | undefined, error: Error) { return this.handleFailure(job, error); }
 }
 
@@ -35,5 +38,6 @@ export class AutoTurnOffCostaRicaProcessor extends CountryCoordinatorProcessor {
   constructor(coordinator: AutoTurnOffCoordinator) { super(coordinator); }
 
   @OnWorkerEvent('failed')
+  @ContainFailure()
   failed(job: Job<{ executionId: string }> | undefined, error: Error) { return this.handleFailure(job, error); }
 }

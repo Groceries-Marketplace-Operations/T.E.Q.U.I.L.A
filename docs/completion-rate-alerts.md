@@ -20,11 +20,23 @@ Los valores iniciales son 10% de cancelación base, 15 puntos de desviación y 1
 
 Los eventos se guardan por aplicación + order ID, conservando identificadores int64 como texto. Los duplicados no suman órdenes y un evento en curso tardío no revierte un estado final. Un `orderNew` tardío puede completar la fecha de creación de una orden que ya terminó. No se guarda el cuerpo completo ni información de repartidores en las tablas nuevas.
 
-Las cancelaciones genéricas (170) se consultan en `/v1/order/order/detail` en cuanto se guarda su webhook, siguiendo el flujo de `CancelOrderStatusSerializer` de grocery_tools. La respuesta al webhook no espera a DiDi: una consulta fallida deja la cancelación guardada para el reintento periódico. En cada ciclo se reintentan hasta 20 órdenes en grupos de cinco, con tiempo límite por consulta. El historial muestra las cancelaciones pendientes como «En proceso de clasificación»; quedan fuera del denominador y no generan alertas basadas en un CR potencialmente incompleto.
+Las cancelaciones genéricas (170) se consultan en `/v1/order/order/detail` en cuanto se guarda su webhook, siguiendo el flujo de `CancelOrderStatusSerializer` de grocery_tools. La respuesta al webhook no espera a DiDi: una consulta fallida deja la cancelación guardada para el reintento periódico. En cada ciclo se reintentan hasta 20 órdenes en grupos de cinco, con tiempo límite por consulta. Se espera al menos dos minutos para reintentar casos recientes. Después de los primeros 30 minutos se consulta como máximo cada media hora, hasta completar 26 horas. El historial conserva las cancelaciones pendientes como «En proceso de clasificación». Quedan fuera del cálculo y no bloquean alertas si las órdenes conocidas ya alcanzan el volumen y la desviación configurados.
+
+## Aviso preventivo de pedidos sin avance
+
+En las marcas con alertas habilitadas, Tequila revisa cada dos minutos los pedidos de la última hora que siguen en estado 100, 120 o 130, sin estado final y sin aceptación registrada por Tequila. El aviso requiere un intento de aceptación fallido o una aceptación externa y distingue Shopper (12011), aceptación desactivada y otros fallos. Una demora del webhook también puede explicar la ausencia de novedades. El equipo debe contrastarla con DiDi. Este aviso no suma cancelaciones ni genera cierres.
+
+| Variable del backend | Valor inicial | Uso |
+| --- | --- | --- |
+| `CR_STALL_ALERTS_ENABLED` | `true` | Desactivar con `false` para omitir solo el aviso preventivo. |
+| `CR_STALL_MINUTES` | 15 | Minutos sin avance, de 5 a 45. |
+| `CR_STALL_MIN_ORDERS` | 3 | Pedidos por tienda, de 2 a 100. |
+
+El aviso se envía al grupo de alertas, agrupa hasta ocho tiendas y marca cada tienda en Redis durante una hora para evitar repeticiones. Un rechazo HTTP explícito permite un nuevo intento después de cinco minutos. Si no hubo una respuesta verificable se mantiene el plazo de una hora. El aviso no incluye datos de clientes ni IDs de pedidos.
 
 ## Ejecución y entregas
 
-El coordinador despierta cada minuto para recuperar fallos y entregas pendientes, pero una restricción única permite una sola revisión por marca y ventana de 15 minutos, incluso con varias réplicas. Si falta atribuir cancelaciones, vuelve a intentar durante esa ventana de ejecución y guarda el resultado incompleto al final de ese período. El historial muestra las últimas 100 revisiones, métricas, estado y errores de envío.
+El coordinador despierta cada minuto para recuperar fallos y entregas pendientes, pero una restricción única permite una sola revisión por marca y ventana de 15 minutos, incluso con varias réplicas. Si faltan motivos de cancelación y todavía no se alcanza el umbral de alerta, se reintenta durante la ventana y se conserva el resultado incompleto al final del período. El historial muestra las últimas 100 revisiones, métricas, estado y errores de envío.
 
 Las alertas se persisten antes de enviarse, se reclaman mediante actualización condicional y se reintentan hasta tres veces. Se recuperan envíos interrumpidos durante más de dos minutos. Desactivar el monitoreo o el webhook suprime alertas pendientes. D-Chat no ofrece una clave de idempotencia en este contrato: una interrupción después de que el proveedor acepte un mensaje puede causar un reenvío.
 

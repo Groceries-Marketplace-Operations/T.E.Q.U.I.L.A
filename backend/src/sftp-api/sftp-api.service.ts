@@ -3,6 +3,7 @@ import { Actor, changeHistory, recordChanges } from '../integrations/brand-confi
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { Prisma } from '@prisma/client';
+import { retryRead } from '../prisma/pool-control';
 import { PrismaService } from '../prisma/prisma.service';
 import { SftpApiDto } from './sftp-api.dto';
 import { validateAdditionalProducts } from './sftp-api-products';
@@ -177,8 +178,8 @@ export class SftpApiService {
     await this.detail(id);
     const where = { ruleId: id };
     const [data, total] = await Promise.all([
-      this.prisma.sftpApiRun.findMany({ where, select: RUN_SELECT, orderBy: { createdAt: 'desc' }, skip: (page - 1) * 20, take: 20 }),
-      this.prisma.sftpApiRun.count({ where }),
+      retryRead(() => this.prisma.sftpApiRun.findMany({ where, select: RUN_SELECT, orderBy: { createdAt: 'desc' }, skip: (page - 1) * 20, take: 20 })),
+      retryRead(() => this.prisma.sftpApiRun.count({ where })),
     ]);
     return { data, total, page };
   }

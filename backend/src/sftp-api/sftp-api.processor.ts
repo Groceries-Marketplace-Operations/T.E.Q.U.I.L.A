@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { Writable } from 'node:stream';
 import SftpClient = require('ssh2-sftp-client');
 import { decrypt, encrypt } from '../common/crypto.util';
+import { retryRead } from '../prisma/pool-control';
 import { PrismaService } from '../prisma/prisma.service';
 import { DIDI_BASE, parseJsonKeepingIds } from '../queue/handlers/didi-food.util';
 import { resolveSftpApiApplications } from './sftp-api.credentials';
@@ -302,7 +303,7 @@ export class SftpApiProcessor extends WorkerHost {
     return result.data.auth_token;
   }
   private async ensureRunning(id: string) {
-    if (!await this.prisma.sftpApiRun.count({ where: { id, status: 'running' } })) throw new Error('La ejecución ya no está activa');
+    if (!await retryRead(() => this.prisma.sftpApiRun.count({ where: { id, status: 'running' } }))) throw new Error('La ejecución ya no está activa');
   }
   private async finish(id: string, status: string, error?: string) {
     await this.prisma.sftpApiRun.updateMany({ where: { id, status: 'running' }, data: { status, error: error ?? null, finishedAt: new Date() } });

@@ -4,7 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { Injectable, Logger } from '@nestjs/common';
 import { Queue } from 'bullmq';
 import { Prisma } from '@prisma/client';
-import { PrismaService } from '../prisma/prisma.service';
+import { JobPrismaService } from '../prisma/prisma.service';
 import { decrypt } from '../common/crypto.util';
 import { AutoTurnOffCancelledError, urgentStockRun } from './auto-turn-off-api.util';
 import { timezoneForCountry } from './auto-fetch-time.util';
@@ -15,7 +15,7 @@ export class AutoTurnOffCoordinator {
   private readonly logger = new Logger(AutoTurnOffCoordinator.name);
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: JobPrismaService,
     private readonly config: ConfigService,
     @InjectQueue('auto-turn-off-shop') private readonly shopQueue: Queue,
   ) {}

@@ -1,3 +1,4 @@
+import { ContainFailure } from '../queue/contain-failure';
 import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -401,6 +402,7 @@ export class UpcActivityPriceProcessor extends WorkerHost {
   }
 
   @OnWorkerEvent('failed')
+  @ContainFailure()
   async onFailed(job: Job<{ executionId: string }> | undefined, error: Error) {
     // Bull failed events are diagnostic only. A delayed event may belong to a
     // stale worker after a newer fenced owner has already resumed the same

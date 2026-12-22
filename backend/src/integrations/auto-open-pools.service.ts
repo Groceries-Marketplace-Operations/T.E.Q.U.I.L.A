@@ -1,4 +1,5 @@
 import { ListAutoOpenResultsDto } from './dto/list-auto-open-results.dto';
+import { exportOpenResults, openResultFilter } from './auto-open-report';
 import {
   BadRequestException,
   ConflictException,
@@ -409,6 +410,26 @@ export class AutoOpenPoolsService {
     return { data, total, page: safePage, limit: safeLimit };
   }
 
+  async getExecution(poolId: string, executionId: string) {
+    const execution = await this.prisma.autoOpenExecution.findFirst({
+      where: { id: executionId, poolId },
+      include: { brandRuns: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } },
+    });
+    if (!execution) throw new NotFoundException('Auto Open execution not found');
+    return execution;
+  }
+
+  async exportResults(poolId: string, executionId: string, query: ListAutoOpenResultsDto) {
+    const execution = await this.prisma.autoOpenExecution.findFirst({
+      where: { id: executionId, poolId }, select: { status: true },
+    });
+    if (!execution) throw new NotFoundException('Auto Open execution not found');
+    if (execution.status === 'pending' || execution.status === 'running') {
+      throw new ConflictException('The run must finish before exporting results');
+    }
+    return exportOpenResults(this.prisma, executionId, query);
+  }
+
   async listResults(poolId: string, executionId: string, query: ListAutoOpenResultsDto) {
     const execution = await this.prisma.autoOpenExecution.findFirst({
       where: { id: executionId, poolId }, select: { id: true },
@@ -416,19 +437,7 @@ export class AutoOpenPoolsService {
     if (!execution) throw new NotFoundException('Auto Open execution not found');
     const limit = 25;
     const page = query.page ?? 1;
-    const search = query.search?.trim();
-    const match = { contains: search, mode: Prisma.QueryMode.insensitive };
-    const filters: Record<string, string[]> = {
-      failed: ['closed', 'failed', 'configuration'], request_failed: ['failed'], skipped: ['emergency', 'cr'],
-    };
-    const where: Prisma.AutoOpenShopResultWhereInput = {
-      brandRun: { executionId },
-      brandRunId: query.brandRunId,
-      ...(query.outcome && { outcome: { in: filters[query.outcome] ?? [query.outcome] } }),
-      ...(search && { OR: [
-        { shopId: match }, { appShopId: match }, { shopName: match }, { brandRun: { brandName: match } },
-      ] }),
-    };
+    const where = openResultFilter(executionId, query);
     const [data, total] = await this.prisma.$transaction([
       this.prisma.autoOpenShopResult.findMany({
         where, take: limit, skip: (page - 1) * limit,

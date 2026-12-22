@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { PrismaService } from '../prisma/prisma.service';
+import { JobPrismaService } from '../prisma/prisma.service';
 import { AutoTurnOffService } from './auto-turn-off.service';
 import { timezoneForCountry } from './auto-fetch-time.util';
 import { nextAutoTurnOffOccurrence } from './auto-turn-off-time.util';
@@ -10,7 +10,7 @@ export class AutoTurnOffScheduler {
   private readonly logger = new Logger(AutoTurnOffScheduler.name);
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: JobPrismaService,
     private readonly service: AutoTurnOffService,
   ) {}
 

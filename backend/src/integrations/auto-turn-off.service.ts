@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { AutoOpenStatus, AutoTurnOffRule, Country, Prisma } from '@prisma/client';
-import { PrismaService } from '../prisma/prisma.service';
+import { JobPrismaService } from '../prisma/prisma.service';
 import { JwtUser } from '../auth/types/jwt-user.interface';
 import { CreateAutoTurnOffPoolDto } from './dto/create-auto-turn-off-pool.dto';
 import { UpdateAutoTurnOffPoolDto } from './dto/update-auto-turn-off-pool.dto';
@@ -67,7 +67,7 @@ export class AutoTurnOffService {
   private readonly logger = new Logger(AutoTurnOffService.name);
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly prisma: JobPrismaService,
     @InjectQueue('auto-turn-off-MX') private readonly mexicoQueue: Queue,
     @InjectQueue('auto-turn-off-CO') private readonly colombiaQueue: Queue,
     @InjectQueue('auto-turn-off-CR') private readonly costaRicaQueue: Queue,

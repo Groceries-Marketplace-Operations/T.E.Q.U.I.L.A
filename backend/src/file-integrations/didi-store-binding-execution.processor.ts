@@ -1,3 +1,4 @@
+import { ContainFailure } from '../queue/contain-failure';
 import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -148,6 +149,7 @@ export class DidiStoreBindingExecutionProcessor extends WorkerHost {
   }
 
   @OnWorkerEvent('failed')
+  @ContainFailure()
   async onFailed(job: Job<ExecutionJob> | undefined, error: Error) {
     this.logger.error(`DiDi binding execution ${job?.data.executionId ?? 'unknown'} failed: ${redactSensitiveText(error.message)}`);
     if (!job) return;

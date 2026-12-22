@@ -48,8 +48,11 @@ export class AutoOpenVerificationProcessor extends WorkerHost {
       const check = async (shop: OpeningShop): Promise<OpeningEvidence> => {
         try {
           if (app && secret) {
-            const token = await getAuthToken(app.appId, secret, shop.appShopId, AbortSignal.timeout(30_000));
-            return await verifyOpening(shop, token);
+            return await this.openings.limits.shop(app.appId, async () => {
+              const token = await getAuthToken(app.appId, secret, shop.appShopId, AbortSignal.timeout(30_000));
+              this.openings.limits.recordAuth(JSON.stringify([app.appId, shop.appShopId, shop.shopId]), false);
+              return verifyOpening(shop, token);
+            });
           }
         } catch {
           // Auth errors can include provider URLs. Keep only the safe reason below.
@@ -66,7 +69,11 @@ export class AutoOpenVerificationProcessor extends WorkerHost {
           where: { brandRunId: run.id, outcome: 'pending' },
           select: { shopId: true, appShopId: true }, orderBy: { shopId: 'asc' }, take: BATCH_SIZE,
         });
-        if (!batch.length) throw new Error('Missing pending Auto Open results');
+        if (!batch.length) {
+          // Recover stale counters in-place and continue with other brands.
+          // A single empty checkpoint must not block the entire pool.
+          break;
+        }
         const writes: Prisma.PrismaPromise<unknown>[] = [];
         for (let i = 0; i < batch.length; i += READ_CONCURRENCY) {
           const results = await Promise.all(batch.slice(i, i + READ_CONCURRENCY).map(async shop => ({
