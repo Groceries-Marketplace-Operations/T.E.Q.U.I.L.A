@@ -2,6 +2,7 @@ import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 import { DayOfWeek, ShopPickingModel, StepFailureReason } from '@prisma/client';
+import { lockShopDownloadScope } from '../shops/didi-shop-brand';
 import { PrismaService } from '../prisma/prisma.service';
 import { catalogMutationResourceKey, OperationalLeaseService } from '../prisma/operational-lease.service';
 import { TaskEngineService } from '../tasks/task-engine.service';
@@ -47,6 +48,8 @@ export interface BrandItemExportRow {
 }
 
 export interface BrandShopSyncInput {
+  /** External brand_id verified in DiDi shop detail. Absent on manual Excel imports. */
+  brandId?: string;
   shopId: string;
   appShopId: string;
   name?: string;
@@ -196,7 +199,7 @@ export class HandlerProcessor extends WorkerHost {
           note: `Unknown handler: ${handlerName}`,
         };
       }
-      const ctx = await this.buildContext(stepInstanceId, taskId, noteLines, isLastAttempt);
+      const ctx = await this.buildContext(stepInstanceId, taskId, noteLines, isLastAttempt, handlerName);
       try {
         const result = await fn(ctx);
         const note = noteLines.length ? noteLines.join('\n') : undefined;
@@ -223,7 +226,7 @@ export class HandlerProcessor extends WorkerHost {
 
   // ── Context builder ───────────────────────────────────────────────────────
 
-  private async buildContext(stepInstanceId: string, taskId: string, noteLines: string[], isLastAttempt: boolean): Promise<HandlerContext> {
+  private async buildContext(stepInstanceId: string, taskId: string, noteLines: string[], isLastAttempt: boolean, handlerName?: string): Promise<HandlerContext> {
     const encKey = this.config.get<string>('APP_SECRET_ENCRYPTION_KEY') ?? '';
 
     const task = await this.prisma.task.findUnique({
@@ -316,6 +319,10 @@ export class HandlerProcessor extends WorkerHost {
       syncBrandShops: async (shops) => {
         if (!brand) throw new Error('Task has no brand linked');
 
+        const download = handlerName === 'export_shop_list';
+        if (download && shops.some(shop => !shop.brandId || shop.brandId !== brand.brandId)) {
+          throw new Error('Store download contains a missing or conflicting DiDi brand ID');
+        }
         const validShops = shops.filter(shop => shop.shopId?.trim() && shop.appShopId?.trim());
         if (validShops.length === 0) return { total: 0, created: 0, updated: 0 };
 
@@ -324,6 +331,10 @@ export class HandlerProcessor extends WorkerHost {
           shops: normalizedShops,
           existingByShopId,
         }) => {
+          if (download) {
+            if (!brand.application) throw new Error('Brand has no linked application');
+            await lockShopDownloadScope(tx, brand, brand.application);
+          }
           for (const shop of normalizedShops) {
             const saved = await tx.shop.upsert({
               where: { shopId: shop.shopId },

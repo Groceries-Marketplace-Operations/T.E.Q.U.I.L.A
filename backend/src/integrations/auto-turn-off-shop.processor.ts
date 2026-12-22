@@ -604,7 +604,7 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
     const resolved = deferred
       .map(shop => ({ shopId: shop.shopId, appShopId: mappings.get(shop.shopId) }))
       .filter((shop): shop is { shopId: string; appShopId: string } => Boolean(shop.appShopId));
-    await this.persistResolvedShops(execution.rule.brandId, resolved);
+    await this.persistResolvedShops(execution.rule.brandId, execution.rule.brand.applicationId, resolved);
     const resolvedJobs = deferred.filter(shop => mappings.has(shop.shopId));
     for (let offset = 0; offset < resolvedJobs.length; offset += 100) {
       const chunk = resolvedJobs.slice(offset, offset + 100);
@@ -640,8 +640,16 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
 
   private async persistResolvedShops(
     brandId: string,
+    applicationId: string | null,
     resolved: Array<{ shopId: string; appShopId: string }>,
   ) {
+    if (!applicationId || !resolved.length) return;
+    // /shop/list only identifies the application. Keep the rule's own resolution
+    // cache, but leave ownership in shared catalogs to the verified detail sync.
+    const owners = await this.prisma.brand.findMany({
+      where: { applicationId, deletedAt: null }, select: { id: true }, take: 2,
+    });
+    if (owners.length !== 1 || owners[0].id !== brandId) return;
     for (let offset = 0; offset < resolved.length; offset += 100) {
       const chunk = resolved.slice(offset, offset + 100);
       await this.prisma.$transaction(chunk.map(shop => this.prisma.shop.upsert({

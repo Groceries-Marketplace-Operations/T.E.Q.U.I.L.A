@@ -3,14 +3,14 @@ import { randomUUID } from 'crypto';
 import { mkdir } from 'fs/promises';
 import { join } from 'path';
 import * as Exceljs from 'exceljs';
+import { unambiguousShopMappings, verifiedShopBrand } from '../../shops/didi-shop-brand';
 import { registerHandler, HandlerContext } from '../handler.processor';
 import {
   DIDI_BASE,
   BATCH_SIZE,
   COOLDOWN_BATCH_MS,
-  COOLDOWN_SHOPLIST_MS,
+  fetchShopIdMap,
   fetchWithEndpointContext,
-  generateSignature,
   parseJsonKeepingIds,
   getAuthToken,
   sleep,
@@ -47,58 +47,7 @@ function formatSchedule(bizDayTime: { biz_day: number[]; biz_time: { begin: stri
   return s;
 }
 
-interface BasicShop { shopId: string; appShopId: string }
-
-async function fetchAllShopsBasic(appId: string, appSecret: string, onPage: (n: number, total: number) => void): Promise<BasicShop[]> {
-  const pageSize = 100;
-  const all: BasicShop[] = [];
-  let pageNo = 1;
-  let totalKnown = Infinity;
-  let rateLimitRetries = 0;
-
-  while (all.length < totalKnown) {
-    const timestamp = String(Math.floor(Date.now() / 1000));
-    const params: Record<string, string | number> = { app_id: appId, page_no: pageNo, page_size: pageSize, timestamp };
-    params.sign = generateSignature(params, appSecret);
-
-    const endpoint = 'POST /v1/shop/shop/list';
-    const res = await fetchWithEndpointContext(endpoint, `${DIDI_BASE}/v1/shop/shop/list`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
-    });
-
-    if (!res.ok) throw new Error(`DiDi shop list HTTP error: ${res.status}`);
-    const body = parseJsonKeepingIds(await res.text());
-
-    if (body.errno === 10005) {
-      rateLimitRetries++;
-      if (rateLimitRetries > 3) throw new Error(`DiDi shop list rate limit persisted on page ${pageNo}`);
-      await sleep(COOLDOWN_SHOPLIST_MS);
-      continue;
-    }
-    rateLimitRetries = 0;
-    if (body.errno !== 0) {
-      throw new Error(`DiDi shop list failed (page ${pageNo}): ${body.errmsg} (errno=${body.errno})`);
-    }
-
-    const shops: { shop_id: string; app_shop_id: string }[] = body.data?.shop_list ?? [];
-    totalKnown = body.data?.total ?? 0;
-    for (const s of shops) {
-      all.push({ shopId: String(s.shop_id), appShopId: String(s.app_shop_id) });
-    }
-
-    onPage(pageNo, Math.ceil(totalKnown / pageSize));
-
-    if (shops.length < pageSize) break;
-    pageNo++;
-    await sleep(COOLDOWN_SHOPLIST_MS);
-  }
-
-  return all;
-}
-
-async function exportShopList(ctx: HandlerContext): Promise<unknown> {
+export async function exportShopList(ctx: HandlerContext): Promise<unknown> {
   const { brand } = ctx;
   if (!brand) throw new Error('Task has no brand linked');
   if (!brand.application) throw new Error(`Brand ${brand.brandName} has no linked application`);
@@ -109,33 +58,15 @@ async function exportShopList(ctx: HandlerContext): Promise<unknown> {
 
   // ── 1. Fetch shop list ────────────────────────────────────────────────────
   ctx.addNote(`Fetching shop list for ${brand.brandName}…`);
-  const shops = await fetchAllShopsBasic(appId, appSecret, (page, total) => {
-    logger.log(`Shop list page ${page}/${total}`);
-  });
-  let initialSync = { total: 0, created: 0, updated: 0 };
-  try {
-    initialSync = await ctx.syncBrandShops(shops);
-    ctx.addNote(
-      `${initialSync.total} tiendas sincronizadas en la marca `
-      + `(${initialSync.created} nuevas, ${initialSync.updated} actualizadas).`,
-    );
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    logger.warn(`Local shop synchronization failed; export will continue: ${reason}`);
-    ctx.addNote('⚠ No se pudo actualizar el inventario local; la generación del reporte continuará.');
-  }
-  ctx.addNote(`${shops.length} shops found. Fetching details…`);
-  logger.log(`${brand.brandName}: ${shops.length} shops`);
+  const directory = await fetchShopIdMap(appId, appSecret, undefined, { maxRateLimitRetries: 3 });
+  const shops = unambiguousShopMappings(directory);
+  let unverified = directory.size - shops.length;
+  let otherBrands = 0;
+  ctx.addNote(`${directory.size} tiendas en la aplicación. Verificando la marca de cada tienda…`);
 
   // ── 2. Fetch details in batches ───────────────────────────────────────────
   const rows: (string | number)[][] = [];
-  const detailedShops: Array<{
-    shopId: string;
-    appShopId: string;
-    city?: string;
-    latitude?: string | number;
-    longitude?: string | number;
-  }> = [];
+  const detailedShops: Parameters<HandlerContext['syncBrandShops']>[0] = [];
   const totalBatches = Math.ceil(shops.length / BATCH_SIZE);
 
   for (let bi = 0; bi < totalBatches; bi++) {
@@ -164,14 +95,26 @@ async function exportShopList(ctx: HandlerContext): Promise<unknown> {
       const shop = batch[i];
       const dr = detailResults[i];
       if (dr.status === 'rejected' || dr.value?.errno !== 0 || !dr.value?.data) {
+        unverified++;
         const reason = dr.status === 'rejected' ? (dr.reason as Error).message : `errno=${dr.value?.errno} ${dr.value?.errmsg}`;
         logger.warn(`Detail failed for ${shop.appShopId}: ${reason}`);
         ctx.addNote(`⚠ ${shop.appShopId}: ${reason}`);
         continue;
       }
       const d = dr.value.data;
+      const brandId = verifiedShopBrand(shop, d);
+      if (!brandId) {
+        unverified++;
+        continue;
+      }
+      if (brandId !== brand.brandId) {
+        otherBrands++;
+        continue;
+      }
       const sched = formatSchedule(d.biz_day_time ?? []);
       detailedShops.push({
+        brandId,
+        ...(typeof d.name === 'string' && d.name.trim() ? { name: d.name } : {}),
         shopId: shop.shopId,
         appShopId: shop.appShopId,
         city: d.city_name ?? d.city ?? '',
@@ -193,20 +136,21 @@ async function exportShopList(ctx: HandlerContext): Promise<unknown> {
     if (bi < totalBatches - 1) await sleep(COOLDOWN_BATCH_MS);
   }
 
-  ctx.addNote(`Details fetched: ${rows.length}/${shops.length} shops. Building file…`);
+  ctx.addNote(`${rows.length} tiendas de ${brand.brandName}. Omitidas por otra marca: ${otherBrands}. Sin verificar: ${unverified}.`);
+  if (directory.size > 0 && !rows.length && unverified) {
+    throw new Error('No se pudo confirmar ninguna tienda de esta marca. Revisa los detalles de DiDi antes de volver a intentar.');
+  }
 
+  let sync = { total: 0, created: 0, updated: 0 };
   if (detailedShops.length > 0) {
     try {
-      await ctx.syncBrandShops(detailedShops);
+      sync = await ctx.syncBrandShops(detailedShops);
+      ctx.addNote(`${sync.total} tiendas sincronizadas en la marca (${sync.created} nuevas, ${sync.updated} actualizadas).`);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       logger.warn(`Detailed local shop synchronization failed; export will continue: ${reason}`);
-      ctx.addNote('⚠ No se pudieron actualizar los detalles locales; el reporte seguirá disponible.');
+      ctx.addNote('⚠ No se pudo actualizar el inventario local. El reporte sigue disponible.');
     }
-  }
-
-  if (shops.length > 0 && rows.length === 0) {
-    throw new Error('Could not fetch details for any shop; export file was not generated');
   }
 
   // ── 3. Build .xlsx ────────────────────────────────────────────────────────
@@ -246,9 +190,11 @@ async function exportShopList(ctx: HandlerContext): Promise<unknown> {
   return {
     fileKey: filename,
     totalShops: rows.length,
-    storedShops: initialSync.total,
-    createdShops: initialSync.created,
-    updatedShops: initialSync.updated,
+    otherBrands,
+    unverified,
+    storedShops: sync.total,
+    createdShops: sync.created,
+    updatedShops: sync.updated,
     brand: brand.brandName,
   };
 }
