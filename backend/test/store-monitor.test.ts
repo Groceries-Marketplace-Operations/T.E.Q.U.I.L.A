@@ -104,7 +104,41 @@ test('the window includes its exact boundary and only paired confirmations count
   assert.equal(broad.response.rows[0].code, null);
 });
 
-test('failed requests, pending verification, previous blocks and identity errors never imply closure', async () => {
+test('opening rejections count as closed without claiming a verified reading, respecting filters and protections', async () => {
+  const refusal = { outcome: 'failed', reason: 'request', code: '11040' };
+  const { read } = monitor([
+    shop(1, refusal), shop(2, { ...refusal, code: '11010' }), shop(3, { ...refusal, age: hour + 1 }),
+    shop(4, { outcome: 'closed', reason: 'biz_closed', age: 60_000 }),
+    shop(5, { ...refusal, city: 'Tijuana', code: '58001' }), shop(6, refusal), shop(7, refusal),
+  ], { cr: ['uuid-6'], emergencies: [{ mode: 'shop_list', brandId: 'brand-a', targets: [{ shopId: 'uuid-7' }] }] });
+  const { response, download } = await read({ hours: 1, city: 'Mérida', state: 'closed', group: 'city' });
+  assert.deepEqual(response.counts, { total: 6, open: 0, closed: 3, protected: 2, unknown: 1 });
+  assert.equal(response.closedByRejection, 2);
+  assert.equal(response.total, 3);
+  assert.equal(response.groups[0].closed, 3);
+  assert.equal(response.lastVerified?.getTime(), response.asOf.getTime() - 60_000);
+  assert.deepEqual(download().map(r => [r.reason, r.code]), [
+    ['opening_rejected', '11040'], ['opening_rejected', '11010'], ['biz_closed', null],
+  ]);
+  const tij = (await read({ city: 'Tijuana' })).response;
+  assert.equal(tij.closedByRejection, 1);
+  assert.equal(tij.lastVerified, null);
+});
+
+test('technical failures and missing acknowledgments remain unknown', async () => {
+  const { read } = monitor([
+    ...['10005', '10101', 'HTTP 429', 'HTTP 503', '0', ''].map((code, i) =>
+      shop(i + 1, { outcome: 'failed', reason: 'request', code })),
+    shop(7, { outcome: 'unverified', reason: 'no_ack', code: '11040' }),
+    shop(8, { outcome: 'failed', reason: 'request' }),
+  ]);
+  const { response } = await read();
+  assert.equal(response.closedByRejection, 0);
+  assert.equal(response.counts.unknown, 8);
+  assert.equal(response.lastVerified, null);
+});
+
+test('failed authentication, pending verification, previous blocks and identity errors never imply closure', async () => {
   const { read } = monitor([
     shop(1, { outcome: 'failed', reason: 'auth', code: '10101' }),
     shop(2, { outcome: 'pending', reason: null }), shop(3, { outcome: 'cr', reason: 'cr' }),

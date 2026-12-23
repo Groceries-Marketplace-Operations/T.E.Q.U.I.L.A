@@ -64,6 +64,9 @@
 .sm-overview > .sm-bar { margin: 14px 0 12px; }
 .sm-snapshot { color: var(--sm-muted); font-size: .79rem; }
 .sm-snapshot b { color: var(--text-secondary); font-weight: 600; }
+.sm-snapshot .sm-closed-detail { flex-wrap: wrap; gap: 3px 8px; }
+.sm-closed-detail span + span { border-inline-start: 1px solid var(--sm-line); padding-inline-start: 8px; }
+.sm-code { white-space: nowrap; }
 .sm-snapshot svg { width: 13px; }
 .sm-layout { display: grid; grid-template-columns: clamp(275px,25%,380px) minmax(0,1fr); gap: var(--sm-gap); margin-top: var(--sm-gap); align-items: start; }
 .sm-panel-heading { padding: 14px 16px; min-height: 60px; border-bottom: 1px solid var(--border); }

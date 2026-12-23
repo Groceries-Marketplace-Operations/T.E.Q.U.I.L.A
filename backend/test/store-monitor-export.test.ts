@@ -46,6 +46,17 @@ test('monitor preserves order, literal text, identifiers and CDMX dates across m
   assert.match(sheet.getCell('D6').text, /autenticación/);
 });
 
+test('Excel separates rejected openings from verified closures, retaining the provider code', async () => {
+  const sheet = await read([
+    { ...sample, state: 'closed', reason: 'opening_rejected', code: '11040' },
+    { ...sample, state: 'closed', reason: 'biz_closed' },
+  ]);
+  assert.equal(sheet.getCell('C3').value, 'Cerrada');
+  assert.match(sheet.getCell('D3').text, /rechazó la apertura/);
+  assert.equal(sheet.getCell('L3').value, '11040');
+  assert.match(sheet.getCell('D4').text, /confirmó/);
+});
+
 test('an empty monitor export still provides headers and the time window', async () => {
   const sheet = await read([]);
   assert.equal(sheet.rowCount, 2);
