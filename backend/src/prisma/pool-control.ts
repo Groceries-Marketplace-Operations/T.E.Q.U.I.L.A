@@ -1,12 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
-export const poolDefaults = { orders: 5, api: 5, open: 4, jobs: 4 } as const;
+export const poolDefaults = { orders: 5, api: 5, open: 4, jobs: 4, sftp: 3 } as const;
 export type PoolRole = keyof typeof poolDefaults;
 export const roles = Object.keys(poolDefaults) as PoolRole[];
 
 export function limitFor(role: PoolRole) {
   const value = Number(process.env['PRISMA_' + role.toUpperCase() + '_LIMIT']);
-  return Number.isInteger(value) && value >= 3 && value <= 12 ? value : poolDefaults[role];
+  const max = role === 'sftp' ? 4 : 12;
+  return Number.isInteger(value) && value >= 3 && value <= max ? value : poolDefaults[role];
 }
 
 export function poolUrl(input: string, role: PoolRole) {
@@ -14,7 +15,7 @@ export function poolUrl(input: string, role: PoolRole) {
   url.searchParams.set('connection_limit', String(limitFor(role)));
   url.searchParams.set('application_name', 'tequila-' + role);
   // Bound the wait of background jobs before trying another read. Never retry a provider write.
-  if (role === 'jobs') url.searchParams.set('pool_timeout', '4');
+  if (role === 'jobs' || role === 'sftp') url.searchParams.set('pool_timeout', '4');
   return url.toString();
 }
 
@@ -78,7 +79,7 @@ class PoolWindow {
 
 export const pools = {
   orders: new PoolWindow('orders'), api: new PoolWindow('api'),
-  open: new PoolWindow('open'), jobs: new PoolWindow('jobs'),
+  open: new PoolWindow('open'), jobs: new PoolWindow('jobs'), sftp: new PoolWindow('sftp'),
 };
 
 export function deprioritizeJobs() {

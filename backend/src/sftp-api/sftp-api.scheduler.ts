@@ -1,7 +1,7 @@
 ﻿import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
-import { SftpApiService } from './sftp-api.service';
+import { recoveryWindow, SftpApiService } from './sftp-api.service';
 import { nextSchedule, Schedule } from './sftp-api.util';
 
 @Injectable()
@@ -20,6 +20,21 @@ export class SftpApiScheduler {
       for (const rule of rules) {
         const mode = nextSchedule(rule.schedules as Schedule[], new Date(rule.nextRunAt!.getTime() - 60_000), rule.timeZone).mode;
         await this.service.run(rule.id, mode, undefined, rule.nextRunAt!).catch(() => this.logger.warn(`Ejecución pendiente para ${rule.id}`));
+      }
+      // Normal starts get priority. Use the indexed completion window, then
+      // revalidate under the rule lock before reserving the sole recovery.
+      const now = new Date();
+      const interrupted = await this.prisma.sftpApiRun.findMany({
+        where: { trigger: 'scheduled', status: { in: ['needs_review', 'failed'] }, finishedAt: recoveryWindow(now),
+          rule: { active: true, nextRunAt: { gt: now }, brand: { deletedAt: null } } },
+        orderBy: { finishedAt: 'desc' }, select: { id: true, ruleId: true, mode: true },
+      });
+      const checked = new Set<string>();
+      for (const source of interrupted) {
+        if (checked.has(source.ruleId) || (source.mode !== 'full' && source.mode !== 'delta')) continue;
+        checked.add(source.ruleId);
+        await this.service.recover(source.ruleId, source.mode, source.id)
+          .catch(() => this.logger.warn(`No se pudo revisar la recuperación de ${source.id}`));
       }
     } finally { this.busy = false; }
   }

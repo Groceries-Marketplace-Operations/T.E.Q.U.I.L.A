@@ -15,17 +15,17 @@ export default function SftpApiFiles({ ruleId, runId, canDelete, busy }: { ruleI
     onSuccess: () => { setPage(1); setNotice('Registro eliminado. El archivo podrá procesarse en la próxima lectura si cumple el regex y la antigüedad máxima.'); void qc.invalidateQueries({ queryKey: ['sftp-api', ruleId, 'files'] }); } });
   const remove = (file?: ProcessedFile) => {
     const target = file ? `el registro de ${file.fileName}` : 'todos los registros de archivos de esta ejecución';
-    if (window.confirm(`¿Eliminar ${target}? Esto permite repetir sus envíos. El archivo SFTP y el historial de envíos se conservan.`)) {
+    if (window.confirm(`¿Eliminar ${target}? La siguiente lectura podría repetir envíos a todas las tiendas del archivo. Confirma primero el resultado en DiDi. Se conservan los archivos del SFTP y el historial de envíos.`)) {
       setNotice(''); forget.mutate(file?.id);
     }
   };
   return <section className="sftp-history">
-    <div className="sftp-heading"><div><h3>Archivos registrados</h3><p>Cada nombre se procesa una sola vez por marca, tanto en Full como en Delta. Para repetirlo, elimina su registro.</p></div>
+    <div className="sftp-heading"><div><h3>Archivos registrados</h3><p>Tras una interrupción, Tequila puede recuperar archivos vigentes sin intentos de envío de menú o stock si coinciden el contenido, la configuración y el modo de carga.</p></div>
       {canDelete && <button className="btn btn-secondary" disabled={busy || forget.isPending || !query.data?.total} onClick={() => remove()}>Eliminar registros de esta ejecución</button>}</div>
-    <p>Los errores también quedan registrados. Revisa el resultado antes de reprocesar: un archivo con varias tiendas volverá a enviar información a todas ellas. Se conserva el historial de envíos.</p>
+    <p>Si un envío figura <strong>Por confirmar</strong>, DiDi pudo haberlo recibido. Tequila evita repetir archivos con envíos en curso, parciales o sin confirmar. Verifica el resultado por tienda antes de eliminar registros.</p>
     {busy && <p role="status">Espera a que termine la ejecución para eliminar registros.</p>}
     <ErrorBox error={query.error} /><ErrorBox error={forget.error} />{notice && <p role="status">{notice}</p>}
-    {query.isPending ? <p>Cargando archivos…</p> : !query.data?.data.length ? <p>No hay registros de archivos en esta página de la ejecución. Los archivos omitidos por estar ya procesados pertenecen a su ejecución original.</p> :
+    {query.isPending ? <p>Cargando archivos…</p> : !query.data?.data.length ? <p>No hay registros en esta página. Si hubo recuperación, consulta también su ejecución en el historial.</p> :
       <div className="sftp-table-wrap"><table className="sftp-table"><thead><tr><th>Archivo</th><th>Modificación SFTP · MX</th><th>Procesamiento · MX</th><th>Resultado</th>{canDelete && <th>Acciones</th>}</tr></thead>
         <tbody>{query.data.data.map(file => <tr key={file.id}><td className="sftp-mono">{file.fileName}</td><td>{date(file.modifiedAt)}</td><td>{date(file.processedAt ?? file.createdAt)}</td>
           <td><Badge status={file.status} />{file.error && <small className="sftp-error-text">{file.error}</small>}</td>

@@ -1,6 +1,6 @@
 # SFTP to API
 
-Ruta: `/guaro/integrations/sftp-api`. Disponible en **Integrations → SFTP to API**.
+Abre **Integrations → SFTP to API** en `/tequila/integrations/sftp-api`.
 
 ## Configuración
 
@@ -24,11 +24,11 @@ También se admiten registros completos envueltos en comillas: si el lector obti
 
 La autenticación y las cargas utilizan `https://openapi.didi-food.com`, compartido con los demás flujos DiDi Food.
 
-**Antigüedad máxima del archivo (minutos)**: entero de 1 a 525600, inicialmente 30. Se compara una sola hora de selección con la última modificación (`mtime`) reportada por SFTP, que no necesariamente coincide con la hora de carga si el cliente conserva fechas originales. Solo se descargan archivos que coincidan con el regex, estén dentro del límite (inclusive) y no tengan un registro previo. Fechas futuras se omiten. Al descargar se comprueba que tamaño y modificación no hayan cambiado.
+**Antigüedad máxima del archivo (minutos)** admite de 1 a 525600 minutos. El valor inicial es 30. Tequila calcula la antigüedad de todos los candidatos al seleccionarlos, según la última modificación que informa el SFTP (`mtime`). Si quien sube el archivo conserva su fecha original, esta puede diferir de la hora de carga. Tequila acepta archivos cuya antigüedad sea igual o inferior al límite, incluso durante la recuperación. Tequila omite fechas futuras y nombres fuera del patrón. Al descargar comprueba que el tamaño y la fecha de modificación se mantengan estables.
 
-**Archivos registrados**: la clave es marca/configuración + nombre exacto, compartida entre Full y Delta. Un nombre registrado no se vuelve a descargar, aunque cambie su contenido, carpeta, modo o configuración. Los registros guardan fecha de modificación, hash, ejecución, resultado y error. Los archivos con errores o respuesta incierta también quedan registrados para evitar reintentos automáticos no deseados.
+En **Archivos registrados**, Tequila identifica cada archivo por la regla y el nombre exacto, tanto para Full como para Delta. Guarda fecha de modificación, huella del contenido, ejecución, resultado y error. Un archivo ya procesado queda protegido contra envíos duplicados, incluso si cambia su contenido. Para una actualización nueva, usa un nombre nuevo. Si hubo una interrupción antes del primer intento de envío, consulta [Procesamiento y recuperación](#procesamiento-y-recuperación).
 
-En el modal de una ejecución se puede eliminar un registro o todos los de esa ejecución, con permiso de configuración. El borrado se bloquea si hay ejecuciones pendientes o en curso. Solo elimina la marca de procesamiento: conserva el archivo remoto y los reportes históricos de envíos. La siguiente lectura puede procesarlo de nuevo, siempre que cumpla regex y antigüedad. Si el archivo incluye varias tiendas, se vuelven a enviar las registradas en la marca. revisa los reportes antes de repetir envíos inciertos.
+**Antes de eliminar registros**, verifica el resultado en DiDi por tienda y revisa si ya hubo una recuperación. Eliminar un registro habilita otra lectura del archivo si sigue vigente y coincide con la regla. Esto puede repetir cambios en todas las tiendas del archivo, incluso en las que ya recibieron la actualización. El permiso de configuración permite eliminar un registro o todos los de la ejecución cuando no hay ejecuciones pendientes o en curso. El archivo remoto y los reportes históricos de envíos se conservan.
 
 
 ### Opciones de archivo
@@ -43,7 +43,7 @@ Antes de desplegar, aplicar la migración 20261103010000_sftp_api_file_options y
 
 La limpieza automática se ejecuta diariamente a las 03:00, hora de Ciudad de México (`America/Mexico_City`) y elimina las ejecuciones finalizadas hace más de 72 horas junto con sus envíos, JSON, respuestas y reportes de archivos. No elimina ejecuciones pendientes o en curso ni modifica las configuraciones, horarios o archivos remotos. Se conservan marcadores internos de nombre de archivo por regla, desvinculados del historial y sin hash ni reporte, para no repetir envíos después de la limpieza. Estos marcadores no aparecen en el historial; la acción explícita de eliminar registros de la regla también puede borrarlos. Requiere aplicar la migración `20261022010000_integration_logs_retention` antes de desplegar el backend. Consulta [INTEGRATION_LOG_RETENTION.md](INTEGRATION_LOG_RETENTION.md) para detalles operativos.
 
-La base guarda por ejecución el modo, origen manual/programado, responsable, configuración utilizada, archivos leídos, archivos omitidos, estado y tiempos. Cada intento de envío tiene tienda, nombre y SHA-256 del archivo, endpoint, cantidad de productos, JSON, HTTP, respuesta API, taskID y duración.
+La base guarda por ejecución el modo, origen (manual, programada o recuperación automática), responsable, configuración utilizada, archivos leídos, archivos omitidos, estado y tiempos. Cada intento de envío tiene tienda, nombre y SHA-256 del archivo, endpoint, cantidad de productos, JSON, HTTP, respuesta API, taskID y duración.
 
 En **Historial de lecturas y cargas**, seleccionar una fila o pulsar **Ver envíos** abre un modal con los archivos registrados de esa ejecución, incluidos los errores de lectura, y sus envíos a la API. Ambos listados tienen paginación. **Ver JSON** despliega el detalle justo debajo del envío seleccionado, con opciones para ocultarlo y descargarlo. Puede cerrarse el modal con el botón Cerrar, Escape o al pulsar fuera del modal.
 
@@ -57,7 +57,22 @@ El cuerpo JSON exacto enviado se cifra con AES-256-GCM, usando `APP_SECRET_ENCRY
 
 La cola BullMQ `sftp-api` usa ejecuciones persistidas primero en PostgreSQL. Cada minuto se reconcilian ejecuciones pendientes con Redis. Hay exclusión por marca mediante bloqueo transaccional y un índice único parcial de ejecuciones activas.
 
-Si una tienda falla al autenticarse, la API rechaza su envío o la respuesta no se puede confirmar, se registra el reporte y se continúa con otras tiendas. La ejecución termina **Con errores** y los horarios permanecen activos; el registro del archivo impide repetirlo automáticamente. Una interrupción del worker o un fallo general después de preparar un envío conserva la auditoría y deja la ejecución **Requiere revisión**, sin modificar la activación ni la próxima lectura programada. Los horarios activos continúan con archivos nuevos; los archivos afectados mantienen su registro para evitar reintentos automáticos y los envíos pendientes de confirmación quedan **Por confirmar**. Las configuraciones que ya estaban pausadas requieren reactivación manual.
+### Fallas temporales de conexión
+
+Si se interrumpe la conexión al SFTP o falla el listado por un problema temporal, Tequila hace hasta tres intentos en total. Cierra cada conexión fallida e inicia otra tras una espera de 2 a 3 segundos y luego de 4 a 5 segundos. Si faltan permisos, las credenciales son incorrectas o la carpeta no existe, detiene la lectura. Estos reintentos solo cubren la conexión y el listado inicial.
+
+### Archivos sin enviar tras una interrupción
+
+Cada minuto, Tequila revisa las lecturas programadas que terminaron con **Error** o **Requiere revisión** hace entre 1 y 10 minutos. Si la regla sigue activa, la lectura interrumpida es la última y quedan archivos vigentes con huella registrada y sin intentos de envío de menú o stock, Tequila puede iniciar una sola **Recuperación automática** (`recovery`). Puedes identificarla en **Historial de lecturas y cargas**. La siguiente lectura programada tiene prioridad y mantiene su horario. Si quedan pendientes, las lecturas posteriores del mismo modo pueden volver a evaluarlos mientras sigan vigentes.
+
+Para recuperar un archivo, Tequila verifica que siga disponible y vigente, que coincidan su contenido y la configuración de la regla, que el modo de carga sea el original (Full o Delta) y que no exista un intento de envío previo de menú o stock. Una consulta de autenticación por sí sola no cuenta como envío de datos. El reporte del archivo recuperado indica la ejecución de origen. Los archivos sustituidos por información más reciente se muestran como **Sustituido por archivo reciente**.
+
+### Cómo interpretar el historial
+
+- Un archivo **sin intento de envío** quedó pendiente antes de preparar la primera carga de menú o stock. Si reúne las condiciones anteriores, Tequila puede recuperarlo sin que tengas que eliminar su registro.
+- **Por confirmar** significa que falta una respuesta verificable. DiDi pudo recibir los datos. Verifica el estado en DiDi por tienda antes de repetir la operación. Tequila excluye de la recuperación automática los archivos con intentos en curso, resultados inciertos o envíos parciales.
+- **Requiere revisión** indica que debes revisar los archivos y los intentos por separado. Por ejemplo, si el archivo A llegó a DiDi, el B quedó sin respuesta y el C quedó pendiente antes de preparar su envío, solo el C puede recuperarse automáticamente.
+- **Con errores** puede incluir fallas de autenticación de una tienda, rechazos de la API o respuestas sin confirmar. Los demás envíos continúan y la programación se mantiene activa.
 
 Se conservan los primeros 30,000 IDs de producto únicos por tienda y archivo, tanto en Full como en Delta. Las filas de IDs adicionales se descartan y se reporta su cantidad. Si se repite un ID seleccionado, incluso después del límite, se conserva la fila con menor precio efectivo (oferta válida o precio regular), incluido su stock. En empate se conserva la primera; si Delta no tiene precios comparables, también se conserva la primera y se informa. Delta sigue enviando solo ID y stock. Los duplicados, sus filas y la selección quedan en el detalle del archivo registrado, sin convertir la ejecución en error.
 

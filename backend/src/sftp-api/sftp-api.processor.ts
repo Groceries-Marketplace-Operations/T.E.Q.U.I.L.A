@@ -10,7 +10,8 @@ import { tmpdir } from 'node:os';
 import { Writable } from 'node:stream';
 import SftpClient = require('ssh2-sftp-client');
 import { decrypt, encrypt } from '../common/crypto.util';
-import { retryRead } from '../prisma/pool-control';
+import { connectAndListSftp } from './sftp-api-connect';
+import { recoverableFiles } from './sftp-api-recovery';
 import { PrismaService } from '../prisma/prisma.service';
 import { DIDI_BASE, parseJsonKeepingIds } from '../queue/handlers/didi-food.util';
 import { resolveSftpApiApplications } from './sftp-api.credentials';
@@ -48,7 +49,7 @@ export class SftpApiProcessor extends WorkerHost {
       for (const sensitive of [secret, password]) if (sensitive) message = message.split(sensitive).join('<redacted>');
       return message.replace(/(auth_token|app_secret|password)["'\s:=]+[^\s,;&"']+/gi, '$1=<redacted>').slice(0, 1200);
     };
-    const client = new SftpClient(`sftp-api-${id}`);
+    let client: SftpClient | undefined;
     let failed = 0;
     let skipped = 0;
     let stagingDirectory: string | undefined;
@@ -77,19 +78,24 @@ export class SftpApiProcessor extends WorkerHost {
       const key = this.config.getOrThrow<string>('APP_SECRET_ENCRYPTION_KEY');
       secret = decrypt(application.appSecret, key);
       password = decrypt(sftpApplication.password, key);
-      await client.connect({ host: sftpApplication.host, port: sftpApplication.port, username: sftpApplication.username, password, readyTimeout: 30_000,
-        keepaliveInterval: 10_000, keepaliveCountMax: 3, retries: 0 });
-      const entries = (await client.list(rootPath)).filter(e => e.type === '-' && !/[\\/\0]/.test(e.name));
+      const session = await connectAndListSftp(`sftp-api-${id}`, {
+        host: sftpApplication.host, port: sftpApplication.port, username: sftpApplication.username, password,
+      }, rootPath, () => this.ensureRunning(id));
+      client = session.client;
+      const entries = session.entries.filter(e => e.type === '-' && !/[\\/\0]/.test(e.name));
       const matches = regexMatches(rule.fileRegex, entries.map(e => e.name));
       const selectionTime = Date.now();
       const maxAge = (rule.maxFileAgeMinutes ?? 30) * 60_000;
       const eligible = entries.filter((entry, index) => matches[index] && Number.isFinite(entry.modifyTime)
         && selectionTime - entry.modifyTime >= 0 && selectionTime - entry.modifyTime <= maxAge);
       const known = await this.prisma.sftpApiProcessedFile.findMany({
-        where: { ruleId: rule.id, fileName: { in: eligible.map(e => e.name) } }, select: { fileName: true },
+        where: { ruleId: rule.id, fileName: { in: eligible.map(e => e.name) } },
+        select: { id: true, runId: true, fileName: true, modifiedAt: true, fileHash: true, status: true },
       });
       const knownNames = new Set(known.map(file => file.fileName));
-      const fresh = eligible.filter(entry => !knownNames.has(entry.name));
+      const recovery = await recoverableFiles(this.prisma, rule, run, known, eligible);
+      const fresh = eligible.filter(entry => recovery.has(entry.name)
+        || (run.trigger !== 'recovery' && !knownNames.has(entry.name)));
       const captures = rule.shopSource === 'filename' ? regexMatches(rule.shopRegex, fresh.map(f => f.name)) : null;
       const invalidNames = new Set<string>();
       // Keep malformed names for a configuration error, but never download unrelated stores.
@@ -114,9 +120,14 @@ export class SftpApiProcessor extends WorkerHost {
       const parsed: Parsed[] = [];
       for (const entry of selected) {
         await this.ensureRunning(id);
-        const marker = await this.prisma.sftpApiProcessedFile.createMany({ data: [{ ruleId: rule.id, runId: id, fileName: entry.name,
-          modifiedAt: new Date(entry.modifyTime), status: 'processing' }], skipDuplicates: true });
-        if (!marker.count) { skipped++; continue; }
+        const pending = recovery.get(entry.name);
+        let claimed = false;
+        if (!pending) {
+          const marker = await this.prisma.sftpApiProcessedFile.createMany({ data: [{ ruleId: rule.id, runId: id, fileName: entry.name,
+            modifiedAt: new Date(entry.modifyTime), status: 'processing' }], skipDuplicates: true });
+          if (!marker.count) { skipped++; continue; }
+          claimed = true;
+        }
         try {
           if (invalidNames.has(entry.name)) {
             throw new Error('El regex de tienda debe capturar el app_shop_id en su primer grupo');
@@ -134,9 +145,32 @@ export class SftpApiProcessor extends WorkerHost {
           const after = await client.stat(path);
           if (after.size !== entry.size || after.modifyTime !== entry.modifyTime || bytes !== entry.size) throw new Error(`${entry.name} cambió durante la lectura`);
           const buffer = Buffer.concat(chunks);
+          const fileHash = hash(buffer);
+          if (pending && (fileHash !== pending.marker.fileHash || Date.now() - entry.modifyTime > maxAge)) {
+            skipped++; continue;
+          }
           const content = decodeFile(buffer, rule);
           const reports: string[] = [];
           const stores = parseFile(content, entry.name, rule as unknown as ParseConfig, run.mode as Mode, reports, allowedShops);
+          if (pending) {
+            // A shared file is the unit of deduplication. Do not move its marker
+            // if a later write would be forgotten on a second interruption.
+            if ([...stores.keys()].some(shop => pending.superseded.has(shop))) {
+              await this.prisma.sftpApiProcessedFile.updateMany({
+                where: { ...pending.marker, ruleId: rule.id },
+                data: { status: 'superseded', processedAt: new Date(), error: 'Se omitió el archivo por un envío posterior a una de sus tiendas.' },
+              });
+              skipped++; continue;
+            }
+            const sourceRun = pending.marker.runId;
+            const claim = await this.prisma.sftpApiProcessedFile.updateMany({
+              where: { ...pending.marker, ruleId: rule.id },
+              data: { runId: id, status: 'processing', processedAt: null },
+            });
+            if (!claim.count) { skipped++; continue; }
+            claimed = true;
+            reports.push(`Recuperado de la ejecución ${sourceRun} sin envío previo.`);
+          }
           if (!stores.size) {
             skipped++;
             await this.completeFile(rule.id, entry.name, 'excluded', reports.join('\n'));
@@ -145,7 +179,6 @@ export class SftpApiProcessor extends WorkerHost {
           appendAdditionalProducts(stores, rule.additionalProducts, run.mode as Mode, reports);
           const newName = rule.renameFile ? renamedFile(entry.name, rule.renameRegex, rule.renameReplacement) : entry.name;
           if (newName !== entry.name && await client.exists(posix.join(rootPath, newName))) throw new Error('El nombre de destino ya existe: ' + newName);
-          const fileHash = hash(buffer);
           // Keep only the index in memory. Encrypt temporary product data using the
           // existing application key; never use remote filenames as local paths.
           const stagedPath = join(stagingDirectory, `${parsed.length}.enc`);
@@ -157,7 +190,7 @@ export class SftpApiProcessor extends WorkerHost {
           parsed.push({ name: entry.name, hash: fileHash, shops: [...stores.keys()], path: stagedPath, modified: entry.modifyTime, size: entry.size, renamed: newName });
         } catch (error) {
           failed++;
-          await this.completeFile(rule.id, entry.name, 'failed', safeError(error));
+          if (claimed) await this.completeFile(rule.id, entry.name, 'failed', safeError(error));
         }
       }
       if (!parsed.length && !failed) {
@@ -205,6 +238,13 @@ export class SftpApiProcessor extends WorkerHost {
             const payload = { auth_token: token, ...(run.mode === 'full' ? groceryPayload(shop, batch) : { stock_list: batch }) };
             const body = JSON.stringify(payload);
             const cooldown = run.mode === 'delta' ? await this.stockLimiter.acquire(application.appId, shop, () => this.ensureRunning(id)) : undefined;
+            // A cooldown can exceed a minute. Do not send stale recovery data.
+            if (recovery.has(file.name) && Date.now() - file.modified > maxAge) {
+              await cooldown?.();
+              failed++;
+              fileErrors.push(`Tienda ${shop}: el archivo venció antes de recuperar el envío.`);
+              break;
+            }
             const sentAt = new Date();
             // The exact request is encrypted; UI/export receive the same JSON with the token masked.
             const audit = await this.prisma.sftpApiUpload.create({ data: {
@@ -282,7 +322,7 @@ export class SftpApiProcessor extends WorkerHost {
         await this.finish(id, 'failed', safeError(error));
       }
     } finally {
-      await client.end().catch(() => undefined);
+      await client?.end().catch(() => undefined);
       // This path is exclusively created by mkdtemp above, never supplied by SFTP.
       if (stagingDirectory) await rm(stagingDirectory, { recursive: true, force: true });
     }
@@ -303,7 +343,7 @@ export class SftpApiProcessor extends WorkerHost {
     return result.data.auth_token;
   }
   private async ensureRunning(id: string) {
-    if (!await retryRead(() => this.prisma.sftpApiRun.count({ where: { id, status: 'running' } }))) throw new Error('La ejecución ya no está activa');
+    if (!await this.prisma.sftpApiRun.count({ where: { id, status: 'running' } })) throw new Error('La ejecución ya no está activa');
   }
   private async finish(id: string, status: string, error?: string) {
     await this.prisma.sftpApiRun.updateMany({ where: { id, status: 'running' }, data: { status, error: error ?? null, finishedAt: new Date() } });
