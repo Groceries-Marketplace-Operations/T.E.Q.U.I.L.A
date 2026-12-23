@@ -375,6 +375,8 @@ export class AutoOpenProcessor extends WorkerHost {
   private async enqueuePendingBrandRuns(executionId: string) {
     const runs = await this.prisma.autoOpenBrandExecution.findMany({
       where: { executionId, status: AutoOpenStatus.pending },
+      // Start large brands while all three workers can still overlap.
+      orderBy: [{ totalShops: 'desc' }, { id: 'asc' }],
       select: { id: true },
     });
     if (!runs.length) {

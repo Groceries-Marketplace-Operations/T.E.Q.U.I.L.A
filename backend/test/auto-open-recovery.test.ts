@@ -38,7 +38,10 @@ test('startup recovery requeues unfinished brand checkpoints after a restart', a
     autoOpenExecution: { findMany: async () => [execution] },
     autoOpenBrandExecution: {
       updateMany: async ({ data }: any) => { Object.assign(run, data); return { count: 1 }; },
-      findMany: async () => run.status === AutoOpenStatus.pending ? [{ id: run.id }] : [],
+      findMany: async ({ orderBy }: any) => {
+        assert.deepEqual(orderBy, [{ totalShops: 'desc' }, { id: 'asc' }]);
+        return run.status === AutoOpenStatus.pending ? [{ id: run.id }] : [];
+      },
     },
   };
   const queue = {

@@ -120,9 +120,12 @@ function fixture(
         }));
         return { count: data.length };
       },
-      findMany: async ({ where }: any) => brandRuns
-        .filter(run => run.executionId === where.executionId && run.status === where.status)
-        .map(run => ({ id: run.id })),
+      findMany: async ({ where, orderBy }: any) => {
+        assert.deepEqual(orderBy, [{ totalShops: 'desc' }, { id: 'asc' }]);
+        return brandRuns.filter(run => run.executionId === where.executionId && run.status === where.status)
+          .sort((a,b) => b.totalShops - a.totalShops || a.id.localeCompare(b.id))
+          .map(run => ({ id: run.id }));
+      },
       findUnique: async ({ where }: any) => brandRuns.find(run => run.id === where.id) ?? null,
       updateMany: async ({ where, data }: any) => {
         const run = brandRuns.find(item => item.id === where.id && item.executionId === where.executionId);
@@ -217,6 +220,19 @@ async function prepareAndRunBrand(value: ReturnType<typeof fixture>) {
   assert.equal(value.checks.length, value.results.some(r => r.outcome === 'pending') ? 1 : 0);
   for (const job of value.checks) await value.verifier.process(job as never);
 }
+
+test('large brands start first and completed brands are never scheduled again', async () => {
+  const value = fixture(true, false);
+  value.execution.status = AutoOpenStatus.running;
+  for (const [i, totalShops] of [10, 1619, 5402, 1027, 6500].entries()) {
+    value.brandRuns.push({
+      id: 'run-' + i, executionId: value.execution.id, totalShops,
+      status: i === 4 ? AutoOpenStatus.done : AutoOpenStatus.pending,
+    } as any);
+  }
+  await value.processor.process({ name: 'prepare-pool', data: { executionId: value.execution.id } } as never);
+  assert.deepEqual(value.queued.map(j => j.data.brandRunId), ['run-2', 'run-1', 'run-3', 'run-0']);
+});
 
 test('dry-run segments work by brand, checkpoints progress, and never calls DiDi', async t => {
   const originalFetch = global.fetch;

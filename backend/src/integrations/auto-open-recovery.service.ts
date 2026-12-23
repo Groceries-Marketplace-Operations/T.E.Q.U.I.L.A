@@ -99,6 +99,7 @@ export class AutoOpenRecoveryService implements OnModuleInit {
 
           const pendingRuns = await this.prisma.autoOpenBrandExecution.findMany({
             where: { executionId: execution.id, status: AutoOpenStatus.pending },
+            orderBy: [{ totalShops: 'desc' }, { id: 'asc' }],
             select: { id: true },
           });
           for (const run of pendingRuns) {
