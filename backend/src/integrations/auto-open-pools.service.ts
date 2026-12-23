@@ -1,3 +1,4 @@
+import { autoOpenQueue, inManagedScope, OXXO_MX_POOL, OXXO_MX_BRAND_ID, OXXO_QUEUE } from './auto-open-scope';
 import { ListAutoOpenResultsDto } from './dto/list-auto-open-results.dto';
 import { exportOpenResults, openResultFilter } from './auto-open-report';
 import {
@@ -48,6 +49,7 @@ export class AutoOpenPoolsService {
     private readonly config: ConfigService,
     @InjectQueue('auto-open') private readonly queue: Queue,
     private readonly selection: AutoOpenSelectionService,
+    @InjectQueue(OXXO_QUEUE) private readonly oxxoQueue?: Queue,
   ) {}
 
   remoteWritesEnabled() {
@@ -66,8 +68,9 @@ export class AutoOpenPoolsService {
     };
   }
 
-  async ensureManagedKaPools() {
+  async ensureManagedKaPools(onlyCountry?: Country) {
     for (const definition of MANAGED_KA_POOLS) {
+      if (onlyCountry && definition.country !== onlyCountry) continue;
       await this.prisma.$transaction(async tx => {
         const pool = await tx.autoOpenPool.upsert({
           where: { managedKey: definition.key },
@@ -81,53 +84,103 @@ export class AutoOpenPoolsService {
             timezone: 'America/Mexico_City',
             webhook: { connect: { id: AUTO_OPEN_NOTIFICATION_WEBHOOK_ID } },
           },
-          update: { webhook: { connect: { id: AUTO_OPEN_NOTIFICATION_WEBHOOK_ID } } },
+          // Preserve a chosen MX notification destination on refresh and split.
+          update: definition.country === Country.MX ? {} : {
+            webhook: { connect: { id: AUTO_OPEN_NOTIFICATION_WEBHOOK_ID } },
+          },
           select: { id: true },
         });
+        // Always lock the original pool first. A cutover cannot race another
+        // reconciliation, a manual run, or an operator editing either group.
         await this.lockPoolForUpdate(tx, pool.id);
-        const lockedPool = await tx.autoOpenPool.findUnique({
-          where: { id: pool.id },
-          select: {
-            brands: { select: { brandId: true } },
-            brandExclusions: { select: { brandId: true } },
-          },
-        });
-        if (!lockedPool) throw new NotFoundException('Auto Open pool not found');
+        const parent = await this.readMembership(tx, pool.id);
         const brands = await tx.brand.findMany({
           where: { country: definition.country, kaType: KaType.KA, deletedAt: null },
-          select: { id: true },
+          select: { id: true, brandId: true },
         });
-        const excludedBrandIds = new Set(
-          lockedPool.brandExclusions.map(exclusion => exclusion.brandId),
-        );
-        const brandIds = brands
-          .map(brand => brand.id)
-          .filter(brandId => !excludedBrandIds.has(brandId));
-        const desiredBrandIds = new Set(brandIds);
-        const currentBrandIds = new Set(
-          lockedPool.brands.map(association => association.brandId),
-        );
-        const membershipChanged = desiredBrandIds.size !== currentBrandIds.size
-          || brandIds.some(brandId => !currentBrandIds.has(brandId));
-        if (membershipChanged) {
-          const activeExecution = await tx.autoOpenExecution.findFirst({
-            where: { poolId: pool.id, status: { in: ['pending', 'running'] } },
-            select: { id: true },
+        if (definition.key === 'ka-MX') {
+          const oxxo = brands.find(brand => brand.brandId === OXXO_MX_BRAND_ID);
+          let separate = await tx.autoOpenPool.findUnique({
+            where: { managedKey: OXXO_MX_POOL }, select: { id: true },
           });
-          if (activeExecution) return;
+          if (oxxo && (!separate || parent.brands.some(item => item.brandId === oxxo.id))) {
+            if (await this.hasOpenExecution(tx, pool.id)) return;
+            const wasExcluded = parent.brandExclusions.some(item => item.brandId === oxxo.id);
+            if (!separate) {
+              separate = await tx.autoOpenPool.create({
+                data: {
+                  managedKey: OXXO_MX_POOL, name: 'KA Auto Open — OXXO México', country: Country.MX,
+                  active: parent.active && !wasExcluded, dryRun: parent.dryRun,
+                  executionHours: parent.executionHours, timezone: parent.timezone,
+                  webhookId: parent.webhookId,
+                },
+                select: { id: true },
+              });
+              if (wasExcluded) {
+                await tx.autoOpenPoolBrandExclusion.createMany({
+                  data: [{ poolId: separate.id, brandId: oxxo.id }], skipDuplicates: true,
+                });
+              }
+              if (parent.name === 'KA Auto Open — Mexico') {
+                await tx.autoOpenPool.update({
+                  where: { id: parent.id }, data: { name: 'KA Auto Open — México (sin OXXO)' },
+                });
+              }
+            }
+            // A rollback to a version that treats MX as one list must not
+            // silently pull this brand back into both schedules.
+            await tx.autoOpenPoolBrandExclusion.createMany({
+              data: [{ poolId: pool.id, brandId: oxxo.id }], skipDuplicates: true,
+            });
+          }
+          if (separate) {
+            await this.lockPoolForUpdate(tx, separate.id);
+            const child = await this.readMembership(tx, separate.id);
+            await this.syncMembership(tx, child, oxxo ? [oxxo.id] : []);
+          }
         }
-        await tx.autoOpenPoolBrand.deleteMany({
-          where: {
-            poolId: pool.id,
-            ...(brandIds.length > 0 ? { brandId: { notIn: brandIds } } : {}),
-          },
-        });
-        if (brandIds.length > 0) {
-          await tx.autoOpenPoolBrand.createMany({
-            data: brandIds.map(brandId => ({ poolId: pool.id, brandId })),
-            skipDuplicates: true,
-          });
-        }
+        await this.syncMembership(tx, parent, brands
+          .filter(brand => inManagedScope(definition.key, brand.brandId))
+          .map(brand => brand.id));
+      }, { timeout: 10_000 });
+    }
+  }
+
+  private async readMembership(tx: Prisma.TransactionClient, id: string) {
+    const pool = await tx.autoOpenPool.findUnique({
+      where: { id },
+      select: {
+        id: true, name: true, active: true, dryRun: true, timezone: true, executionHours: true, webhookId: true,
+        brands: { select: { brandId: true } }, brandExclusions: { select: { brandId: true } },
+      },
+    });
+    if (!pool) throw new NotFoundException('Auto Open pool not found');
+    return pool;
+  }
+
+  private hasOpenExecution(tx: Prisma.TransactionClient, poolId: string) {
+    return tx.autoOpenExecution.findFirst({
+      where: { poolId, status: { in: ['pending', 'running'] } }, select: { id: true },
+    });
+  }
+
+  private async syncMembership(
+    tx: Prisma.TransactionClient,
+    pool: { id: string; brands: { brandId: string }[]; brandExclusions: { brandId: string }[] },
+    scope: string[],
+  ) {
+    const excluded = new Set(pool.brandExclusions.map(entry => entry.brandId));
+    const current = new Set(pool.brands.map(entry => entry.brandId));
+    const desired = scope.filter(id => !excluded.has(id));
+    const missing = desired.filter(id => !current.has(id));
+    if (desired.length === current.size && !missing.length) return;
+    if (await this.hasOpenExecution(tx, pool.id)) return;
+    await tx.autoOpenPoolBrand.deleteMany({
+      where: { poolId: pool.id, ...(desired.length ? { brandId: { notIn: desired } } : {}) },
+    });
+    if (missing.length) {
+      await tx.autoOpenPoolBrand.createMany({
+        data: missing.map(brandId => ({ poolId: pool.id, brandId })), skipDuplicates: true,
       });
     }
   }
@@ -238,8 +291,11 @@ export class AutoOpenPoolsService {
                 kaType: KaType.KA,
                 deletedAt: null,
               },
-              select: { id: true },
+              select: { id: true, brandId: true },
             });
+            if (eligibleBrands.some(brand => !inManagedScope(existing.managedKey!, brand.brandId))) {
+              throw new BadRequestException('OXXO México and the rest of Mexico have separate Auto Open groups');
+            }
             const eligibleBrandIds = new Set(eligibleBrands.map(brand => brand.id));
             const invalidBrandIds = touchedBrandIds.filter(brandId => !eligibleBrandIds.has(brandId));
             if (invalidBrandIds.length) {
@@ -463,10 +519,29 @@ export class AutoOpenPoolsService {
       await this.lockPoolForUpdate(tx, poolId);
       const pool = await tx.autoOpenPool.findUnique({
         where: { id: poolId },
-        select: { id: true, active: true, dryRun: true },
+        select: {
+          id: true, active: true, dryRun: true, managedKey: true,
+          brands: { select: { brandId: true, brand: { select: { brandId: true } } } },
+        },
       });
       if (!pool) throw new NotFoundException('Auto Open pool not found');
       if (scheduledSlot && !pool.active) return null;
+
+      if (pool.managedKey === OXXO_MX_POOL) {
+        const [only] = pool.brands;
+        if (pool.brands.length !== 1 || only.brand.brandId !== OXXO_MX_BRAND_ID) {
+          if (skipIfActive) return null;
+          throw new BadRequestException('OXXO México is not included in its Auto Open group');
+        }
+        // On a repeated scheduler tick during the cutover, the previous MX
+        // execution may already have sent OXXO for this same slot.
+        if (scheduledSlot && await tx.autoOpenBrandExecution.findFirst({
+          where: {
+            brandId: only.brandId, execution: { scheduledSlot, pool: { managedKey: 'ka-MX' } },
+          },
+          select: { id: true },
+        })) return null;
+      }
 
       const remoteWritesEnabled = !pool.dryRun && this.remoteWritesEnabled();
       if (!pool.dryRun && !remoteWritesEnabled) {
@@ -482,7 +557,7 @@ export class AutoOpenPoolsService {
           `Auto Open pool already has an active ${active.status} execution: ${active.id}`,
         );
       }
-      return tx.autoOpenExecution.create({
+      const execution = await tx.autoOpenExecution.create({
         data: {
           poolId,
           status: 'pending',
@@ -492,12 +567,13 @@ export class AutoOpenPoolsService {
           scheduledSlot,
         },
       });
+      return { execution, managedKey: pool.managedKey };
     });
   }
 
-  private async enqueueExecution<T extends { id: string }>(execution: T): Promise<T> {
+  private async enqueueExecution<T extends { id: string }>({ execution, managedKey }: { execution: T; managedKey: string | null }): Promise<T> {
     try {
-      await this.queue.add('prepare-pool', { executionId: execution.id }, {
+      await autoOpenQueue(managedKey, this.queue, this.oxxoQueue).add('prepare-pool', { executionId: execution.id }, {
         jobId: `auto-open-prepare-${execution.id}`,
         attempts: 1,
         removeOnComplete: 500,

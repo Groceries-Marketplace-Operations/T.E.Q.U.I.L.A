@@ -2,9 +2,11 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { Country, KaType } from '@prisma/client';
 import { AutoOpenPoolsService } from '../src/integrations/auto-open-pools.service';
+import { OXXO_MX_BRAND_ID, OXXO_MX_POOL } from '../src/integrations/auto-open-scope';
 
 const MX_POOL_ID = '10000000-0000-4000-8000-000000000001';
 const CUSTOM_POOL_ID = '10000000-0000-4000-8000-000000000009';
+const OXXO_POOL_ID = '10000000-0000-4000-8000-000000000004';
 const BRAND_A = '20000000-0000-4000-8000-000000000001';
 const BRAND_B = '20000000-0000-4000-8000-000000000002';
 const BRAND_C = '20000000-0000-4000-8000-000000000003';
@@ -132,8 +134,14 @@ function managedPoolHarness() {
     autoOpenPool: {
       findUnique: async ({ where }: any) => {
         operationLog.push('pool.find');
-        const pool = pools.get(where.id);
+        const pool = where.managedKey ? [...pools.values()].find(p => p.managedKey === where.managedKey) : pools.get(where.id);
         return pool ? materializePool(pool) : null;
+      },
+      create: async ({ data }: any) => {
+        assert.equal(data.managedKey, OXXO_MX_POOL);
+        assert.equal(pools.has(OXXO_POOL_ID), false);
+        pools.set(OXXO_POOL_ID, { id: OXXO_POOL_ID, ...data });
+        return { id: OXXO_POOL_ID };
       },
       update: async ({ where, data }: any) => {
         operationLog.push('pool.update');
@@ -171,7 +179,7 @@ function managedPoolHarness() {
         .filter(brand => where.country === undefined || brand.country === where.country)
         .filter(brand => where.kaType === undefined || brand.kaType === where.kaType)
         .filter(brand => where.deletedAt === undefined || brand.deletedAt === where.deletedAt)
-        .map(brand => ({ id: brand.id })),
+        .map(brand => ({ id: brand.id, brandId: brand.brandId })),
     },
     autoOpenPoolBrand: {
       findMany: async ({ where }: any) => [...getMembership(where.poolId)]
@@ -202,6 +210,11 @@ function managedPoolHarness() {
         data.forEach(({ poolId, brandId }: any) => getExclusions(poolId).add(brandId));
         return { count: data.length };
       },
+    },
+    autoOpenBrandExecution: {
+      findFirst: async ({ where }: any) => executions.find(e =>
+        e.poolId === MX_POOL_ID && +e.scheduledSlot === +where.execution.scheduledSlot &&
+        e.completedBrands?.includes(where.brandId)) ?? null,
     },
     autoOpenExecution: {
       findFirst: async ({ where }: any) => {
@@ -266,6 +279,10 @@ function managedPoolHarness() {
     { get: () => serverRemoteWritesEnabled ? 'true' : undefined } as never,
     queue as never,
     {} as never,
+    { add: async () => {
+      queueTransactionStates.push(transactionActive);
+      operationLog.push('oxxo-queue.add');
+    } } as never,
   );
   return {
     service,
@@ -280,6 +297,79 @@ function managedPoolHarness() {
     setServerRemoteWritesEnabled: (enabled: boolean) => { serverRemoteWritesEnabled = enabled; },
   };
 }
+
+function mexicoFixture() {
+  const state = managedPoolHarness();
+  state.brands.push({
+    id: BRAND_C, brandId: OXXO_MX_BRAND_ID, brandName: 'Renamed brand',
+    country: Country.MX, kaType: KaType.KA, deletedAt: null,
+  });
+  state.brands[0].brandName = 'Other OXXO brand';
+  state.memberships.get(MX_POOL_ID)!.add(BRAND_C);
+  Object.assign(state.pools.get(MX_POOL_ID)!, {
+    active: true, dryRun: false, executionHours: [7, 10, 15, 21], webhookId: 'notification',
+  });
+  state.setServerRemoteWritesEnabled(true);
+  return state;
+}
+
+test('MX is split by external ID once, keeps other brands and inherits the initial live schedule', async () => {
+  const v = mexicoFixture();
+  await v.service.ensureManagedKaPools();
+  const oxxo = v.pools.get(OXXO_POOL_ID)!;
+  assert.equal(oxxo.active, true);
+  assert.equal(oxxo.dryRun, false);
+  assert.equal(oxxo.webhookId, 'notification');
+  assert.equal(oxxo.timezone, 'America/Mexico_City');
+  assert.deepEqual(oxxo.executionHours, [7, 10, 15, 21]);
+  assert.deepEqual([...v.memberships.get(MX_POOL_ID)!].sort(), [BRAND_A, BRAND_B]);
+  assert.deepEqual([...v.memberships.get(OXXO_POOL_ID)!], [BRAND_C]);
+  assert.deepEqual([...v.exclusions.get(MX_POOL_ID)!], [BRAND_C]);
+  await assert.rejects(v.service.update(MX_POOL_ID, { includeBrandIds: [BRAND_C] }), /separate/);
+  await assert.rejects(v.service.update(OXXO_POOL_ID, { includeBrandIds: [BRAND_A] }), /separate/);
+  await v.service.update(OXXO_POOL_ID, { executionHours: [9], dryRun: true, active: false });
+  await v.service.ensureManagedKaPools();
+  const saved = v.pools.get(OXXO_POOL_ID)!;
+  assert.deepEqual(saved.executionHours, [9]);
+  assert.equal(saved.active, false);
+  assert.equal(saved.dryRun, true);
+  assert.deepEqual(v.pools.get(MX_POOL_ID)!.executionHours, [7, 10, 15, 21]);
+  assert.deepEqual([...v.memberships.get(CUSTOM_POOL_ID)!], [BRAND_A, BRAND_B]);
+});
+
+test('cutover defers until the current MX job finishes and never repeats a scheduled OXXO slot', async () => {
+  const v = mexicoFixture();
+  const slot = new Date('2026-12-23T03:00:00Z');
+  v.executions.push({ poolId: MX_POOL_ID, status: 'running', scheduledSlot: slot, completedBrands: [BRAND_C] });
+  await v.service.ensureManagedKaPools();
+  assert.equal(v.pools.has(OXXO_POOL_ID), false);
+  assert.equal(v.memberships.get(MX_POOL_ID)!.has(BRAND_C), true);
+  v.executions[0].status = 'done';
+  await v.service.ensureManagedKaPools();
+  assert.equal(await v.service.runScheduled(OXXO_POOL_ID, slot), null);
+  const next = new Date('2026-12-23T13:00:00Z');
+  assert.ok(await v.service.runScheduled(OXXO_POOL_ID, next));
+  assert.ok(await v.service.runScheduled(MX_POOL_ID, next));
+  assert.equal(await v.service.runScheduled(OXXO_POOL_ID, next), null);
+  assert.deepEqual(v.operationLog.filter(entry => entry.endsWith('queue.add')), ['oxxo-queue.add', 'queue.add']);
+  assert.deepEqual(v.queueTransactionStates, [false, false]);
+});
+
+test('an existing opt-out cannot become an automatic live opening after migration', async () => {
+  const v = mexicoFixture();
+  v.memberships.get(MX_POOL_ID)!.delete(BRAND_C);
+  v.exclusions.get(MX_POOL_ID)!.add(BRAND_C);
+  await v.service.ensureManagedKaPools();
+  await v.service.ensureManagedKaPools();
+  assert.equal(v.pools.get(OXXO_POOL_ID)!.active, false);
+  assert.equal(v.exclusions.get(OXXO_POOL_ID)!.has(BRAND_C), true);
+  assert.equal(v.memberships.get(OXXO_POOL_ID)!.size, 0);
+  await assert.rejects(v.service.runNow(OXXO_POOL_ID), /not included/);
+  await v.service.update(OXXO_POOL_ID, { includeBrandIds: [BRAND_C] });
+  await v.service.ensureManagedKaPools();
+  assert.equal(v.memberships.get(OXXO_POOL_ID)!.has(BRAND_C), true);
+  assert.equal(v.memberships.get(MX_POOL_ID)!.has(BRAND_C), false);
+});
 
 test('managed pool membership uses deltas so a new KA from a stale modal is not excluded', async () => {
   const value = managedPoolHarness();

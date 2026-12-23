@@ -5,6 +5,7 @@ import { integrationsApi } from '../../api';
 import client from '../../api/client';
 import { useLang, intlLocaleForLang } from '../../i18n';
 import type { AutoOpenPool, AutoOpenExecution, AutoOpenShopResult } from '../../types';
+import { beforeMexicoSplit } from './auto-open-scope';
 import './auto-open-results.css';
 
 function useLabels() {
@@ -77,9 +78,9 @@ export function OpenGuide({ hasCR = false }: { hasCR?: boolean }) {
       <h4>{l('Cobertura de los pools', 'Pool coverage', '分组覆盖范围')}</h4>
       <dl className="ao-glossary">
         <div><dt>{l('Pools y marcas', 'Pools and brands', '分组和品牌')}</dt><dd>{l(
-          'Un pool agrupa marcas con el mismo horario y modo. El resumen suma todos los pools, incluso los inactivos. Una marca y sus tiendas cuentan una vez por cada pool al que pertenecen.',
-          'A pool groups brands by schedule and mode. Totals include inactive pools and count each brand and its stores once per membership.',
-          '分组内的品牌使用同一时间表和模式。汇总包含停用的分组，品牌和店铺按所属分组分别计数。')}</dd></div>
+          'Un pool agrupa marcas con el mismo horario y modo. El resumen suma los grupos visibles, incluso los inactivos. Cada marca y sus tiendas cuentan una vez por grupo.',
+          'A pool groups brands by schedule and mode. Totals include all visible pools, even inactive ones. Each brand and its stores count once per group.',
+          '分组内的品牌使用同一时间表和模式。汇总包含当前显示的所有分组（含停用分组），品牌和店铺按所属分组分别计数。')}</dd></div>
         <div><dt>{l('Tiendas locales', 'Local stores', '本地店铺')}</dt><dd>{l(
           'Tiendas registradas en Tequila que siguen en el catálogo de esas marcas. Incluye abiertas, cerradas y protegidas.',
           'Stores in the Tequila catalog for these brands, including open, closed and protected stores.',
@@ -122,14 +123,20 @@ export function OpenGuide({ hasCR = false }: { hasCR?: boolean }) {
       </dl>
     </details>
     <details>
-      <summary>{l('Cómo validamos la apertura', 'How opening is verified', '如何验证开店')}</summary>
+      <summary>{l('Cómo se abren y verifican las tiendas', 'How stores are opened and verified', '如何开店并验证')}</summary>
       <ol>
         <li>{l('Para calcular las candidatas restamos del total las tiendas sin aplicación activa y las protegidas. Antes de abrir volvemos a comprobar las protecciones.',
           'We select stores with an active application and skip protected stores before opening.',
           '筛选应用有效的店铺，开店前跳过受保护的店铺。')}</li>
-        <li>{l('En LIVE procesamos varias tiendas en paralelo. Tras solicitar la apertura comprobamos el estado de cada tienda mientras continúan las demás.',
-          'In LIVE mode we process stores in parallel and check the status of each store right after its opening request.',
-          '正式运行时并行处理店铺，提交开店请求后立即检查店铺状态。')}</li>
+        <li>{l('En LIVE empiezan las marcas con más tiendas. Cada aplicación inicia con hasta 4 tiendas simultáneas. Si responde bien, puede subir a 8. Ante demoras, errores técnicos o sobrecarga, baja a 2.',
+          'In LIVE mode, larger brands start first. Each application starts with up to 4 stores at once, can grow to 8 after successful requests and drops to 2 on delays, technical errors or high load.',
+          '正式运行时优先处理店铺数量较多的品牌。每个应用初始并发上限为 4 家，运行顺畅时可增至 8 家。遇到延迟、技术错误或负载过高时降至 2 家。')}</li>
+        <li>{l('Los grupos comparten un máximo de 10 tiendas en proceso y 2 solicitudes de apertura al mismo tiempo. La verificación usa parte de esa capacidad.',
+          'Groups share a maximum of 10 stores in progress and 2 simultaneous opening requests. Verification shares the same store capacity.',
+          '所有分组共用 10 家店铺的并发上限，同时最多发出 2 个开店请求。验证也会占用店铺并发名额。')}</li>
+        <li>{l('Al recibir el acuse de DiDi consultamos de inmediato si la tienda abrió. Las demás tiendas siguen avanzando.',
+          'When DiDi acknowledges the request, we immediately check the store status while other stores continue.',
+          '收到 DiDi 的回执后立即查询营业状态，其他店铺继续处理。')}</li>
         <li>{l('Si la primera consulta no confirma la apertura o falta un acuse de DiDi, volvemos a consultar el estado al final. El resumen espera a que termine esa revisión.',
           'If the first check does not confirm the opening or the acknowledgement is missing, a final read checks the store before the report is sent.',
           '首次检查未确认营业或缺少回执时，发送汇总前会再次查询状态。')}</li>
@@ -174,13 +181,14 @@ function Counts({ run, filter, choose }: { run: Summary; filter?: string; choose
   })}</span>;
 }
 
-export function LastOpening({ run, toggle, expanded }: { run: AutoOpenPool['lastExecution']; toggle: () => void; expanded: boolean }) {
+export function LastOpening({ run, toggle, expanded, beforeSplit }: { run: AutoOpenPool['lastExecution']; toggle: () => void; expanded: boolean; beforeSplit: boolean }) {
   const { l, phase, time } = useLabels();
   if (expanded) return null;
   if (!run) return <p className="ao-no-run">{l('Aún no hay ejecuciones registradas.', 'No runs recorded yet.', '暂无执行记录。')}</p>;
   return <button type="button" className="ao-last" onClick={toggle} aria-expanded={expanded}>
     <span className="ao-run-label"><strong>{l('Última ejecución', 'Latest run', '最近执行')} · {run.dryRun ? 'DRY RUN' : 'LIVE'}</strong>
       <span>{time(run.createdAt)} · {phase(run)}</span>
+      {beforeSplit && <span>{l('Antes de separar OXXO', 'Before the OXXO split', 'OXXO 拆分前')}</span>}
       {legacy(run) && !run.dryRun && <span>{l('Sin validación posterior', 'No follow-up check', '未复查')}</span>}
     </span>
     {!active(run) && <Counts run={run} />}
@@ -256,6 +264,12 @@ function ExecutionDetails({ poolId, run, initialFilter = '' }: { poolId: string;
   const hasCR = run.shopsSkippedCrClosure != null;
   const runs = run.brandRuns ?? [];
   const noApp = runs.filter(b => b.errorMessage === 'No active application linked');
+  const totals = checkpointTotals(run);
+  const resolved = (totals.dryRun ? totals.shopsWouldOpen : totals.shopsOpened) + totals.shopsFailed
+    + totals.shopsSkippedEmergency + (totals.shopsSkippedCrClosure ?? 0)
+    + (totals.shopsUnverified ?? 0) + (totals.shopsPendingVerification ?? 0) / 2;
+  const progress = busy && !run.verificationStartedAt && runs.length && totals.totalShops
+    ? Math.min(99, Math.floor(100 * resolved / totals.totalShops)) : run.progressPercent;
   const totalPages = Math.max(1, Math.ceil((response?.total ?? 0) / 25));
   const retry = <button type="button" className="btn btn-ghost btn-sm" onClick={() => q.refetch()}>{l('Reintentar', 'Retry', '重试')}</button>;
   const options = [
@@ -273,11 +287,11 @@ function ExecutionDetails({ poolId, run, initialFilter = '' }: { poolId: string;
   return <>
     {busy && <p role="status">{phase(run)} · {run.verificationStartedAt
       ? l('Aperturas terminadas', 'Opening attempts complete', '开店请求结束')
-      : run.brandsCompleted + '/' + run.totalBrands + ' ' + l('marcas', 'brands', '品牌')} {run.currentBrand} · {run.progressPercent}%</p>}
+      : run.brandsCompleted + '/' + run.totalBrands + ' ' + l('marcas', 'brands', '品牌')} {run.currentBrand} · {progress}%</p>}
     {run.errorMessage && (old || run.status === 'failed') && <p className="ao-warning">{run.errorMessage}</p>}
     {!old && <small className="ao-hint">{l('Totales de la ejecución. Elige un resultado para filtrar las tiendas.',
       'Run totals. Select a result to filter stores.', '执行总数。选择结果以筛选店铺。')}</small>}
-    <Counts run={checkpointTotals(run)} filter={outcome} choose={old ? undefined : pick} />
+    <Counts run={totals} filter={outcome} choose={old ? undefined : pick} />
     {old ? <>
       <p className="ao-note">{run.dryRun
         ? l('Simulación anterior sin detalle por tienda.', 'Earlier simulation without store details.', '早期模拟没有店铺明细。')
@@ -363,7 +377,7 @@ function ExecutionDetails({ poolId, run, initialFilter = '' }: { poolId: string;
 }
 
 // Fetch the linked run by ID even after it has left the first 20 history entries.
-export function LinkedOpeningReport() {
+export function LinkedOpeningReport({ pools, splitAt }: { pools: AutoOpenPool[]; splitAt?: string }) {
   const { l, time, phase } = useLabels();
   const [params, setParams] = useSearchParams();
   const pool = params.get('poolId') ?? '';
@@ -381,6 +395,7 @@ export function LinkedOpeningReport() {
   });
   if (!execution) return null;
   const run = query.data;
+  const source = pools.find(p => p.id === pool);
   const close = () => {
     const next = new URLSearchParams(params);
     ['poolId', 'executionId', 'outcome'].forEach(k => next.delete(k));
@@ -388,7 +403,10 @@ export function LinkedOpeningReport() {
   };
   return <section className="card ao-results ao-linked">
     <div className="ao-run-picker">
-      <h3>{l('Ejecución del aviso', 'Run from notification', '通知中的执行记录')}</h3>
+      <h3>{l('Ejecución del aviso', 'Run from notification', '通知中的执行记录')}
+        {source && ' · ' + (run && beforeMexicoSplit(source, run.createdAt, splitAt)
+          ? l('México antes de separar OXXO', 'Mexico before the OXXO split', '墨西哥（OXXO 拆分前）') : source.name)}
+      </h3>
       {run && <strong>{time(run.createdAt)} · {run.dryRun ? 'DRY RUN' : 'LIVE'} · {phase(run)}</strong>}
       <button type="button" className="btn btn-ghost btn-sm" onClick={close}>{l('Cerrar detalle', 'Close report', '关闭详情')}</button>
     </div>
@@ -399,7 +417,7 @@ export function LinkedOpeningReport() {
   </section>;
 }
 
-export function OpeningHistory({ pool }: { pool: AutoOpenPool }) {
+export function OpeningHistory({ pool, splitAt }: { pool: AutoOpenPool; splitAt?: string }) {
   const { l, time, phase } = useLabels();
   const qc = useQueryClient();
   const [selected, setSelected] = useState('');
@@ -413,7 +431,8 @@ export function OpeningHistory({ pool }: { pool: AutoOpenPool }) {
   const run = runs.find(e => e.id === selected) ?? runs[0];
   return <section className="auto-open-history ao-results">
     <div className="ao-run-picker">
-      <h3>{l('Resultados por tienda', 'Store results', '店铺结果')}</h3>
+      <h3>{l('Resultados por tienda', 'Store results', '店铺结果')} · {run && beforeMexicoSplit(pool, run.createdAt, splitAt)
+        ? l('México antes de separar OXXO', 'Mexico before the OXXO split', '墨西哥（OXXO 拆分前）') : pool.name}</h3>
       {run && <select className="form-select" value={run.id} aria-label={l('Ejecución', 'Run', '执行')}
         onChange={e => setSelected(e.target.value)}>
         {runs.map(e => <option key={e.id} value={e.id}>{time(e.createdAt)} · {e.dryRun ? 'DRY RUN' : 'LIVE'} · {phase(e)}</option>)}
