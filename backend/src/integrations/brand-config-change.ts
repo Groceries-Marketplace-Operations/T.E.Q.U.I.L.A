@@ -8,7 +8,8 @@ const fields = {
     'hasHeader', 'renameFile', 'renameRegex', 'renameReplacement', 'convertEncoding',
     'sourceEncoding', 'shopSource', 'shopRegex', 'mapping', 'schedules', 'timeZone', 'active', 'additionalProducts'],
   cr: ['crAlertsEnabled', 'crBaselineCancelRate', 'crDeviationPoints', 'crMinOrders',
-    'crAutoClosureEnabled', 'crAutoClosureThreshold', 'crAutoClosureMinOrders', 'crAutoClosureConsecutiveCancellations'],
+    'crAutoClosureEnabled', 'crAutoClosureThreshold', 'crAutoClosureMinOrders', 'crAutoClosureConsecutiveCancellations',
+    'crStallClosureEnabled', 'crStallMinOrders', 'crStallMinutes'],
 };
 type Section = keyof typeof fields;
 

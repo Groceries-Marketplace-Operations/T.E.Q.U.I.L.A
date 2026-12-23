@@ -2,6 +2,7 @@ import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { alertStalledOrders, preventiveSettings } from './cr-stalled-orders';
 import { Actor, changeHistory, recordChanges } from './brand-config-change';
+import { getStallSettings, listStallSettings, resolveStallSettings, saveStallSettings } from './cr-stall-settings';
 import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
@@ -49,14 +50,18 @@ export class CompletionRateService {
   }
 
   async list() {
-    const brands = await this.prisma.brand.findMany({ where: { deletedAt: null }, select: brandSelect, orderBy: { brandName: 'asc' } });
+    const [brands, overrides] = await Promise.all([
+      this.prisma.brand.findMany({ where: { deletedAt: null }, select: brandSelect, orderBy: { brandName: 'asc' } }),
+      listStallSettings(this.prisma),
+    ]);
     return { preventive: preventiveSettings(this.config), dchatConfigured: !!this.destination(), closureDchatConfigured: !!closureDestination(this.config.get<string>('DCHAT_URL'), this.config.get<string>('DCHAT_STORE_CLOSURE_GROUP_ID')), brands: brands.map(({ application, ...brand }) => ({
-      ...brand, application: application ? { appName: application.appName } : null,
+      ...brand, ...resolveStallSettings(brand, overrides), application: application ? { appName: application.appName } : null,
       webhookReady: !!application && !application.deletedAt && !!application.orderWebhookCreatedAt && !!application.orderWebhookTokenHash && !application.orderWebhookDisabledAt,
     })) };
   }
 
   async update(id: string, dto: UpdateCompletionRateDto, actor: Actor) {
+    id = id.toLowerCase(); // Canonical UUID for the advisory lock and the settings key.
     await this.prisma.$transaction(async tx => {
       await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(CAST(${id} AS text), 0))`;
@@ -72,8 +77,12 @@ export class CompletionRateService {
       if (closureEnabled && !closureDestination(this.config.get<string>('DCHAT_URL'), this.config.get<string>('DCHAT_STORE_CLOSURE_GROUP_ID'))) {
         throw new BadRequestException('Configure the dedicated D-Chat group for store closures first');
       }
-      const updated = await tx.brand.update({ where: { id }, data: dto, select: brandSelect });
-      await recordChanges(tx, 'cr', id, actor, brand, updated);
+      const { crStallClosureEnabled, crStallMinOrders, crStallMinutes, ...brandData } = dto;
+      const previous = await getStallSettings(tx, brand);
+      const current = await saveStallSettings(tx, { id, crAutoClosureEnabled: closureEnabled }, previous,
+        { crStallClosureEnabled, crStallMinOrders, crStallMinutes });
+      const updated = await tx.brand.update({ where: { id }, data: brandData, select: brandSelect });
+      await recordChanges(tx, 'cr', id, actor, { ...brand, ...previous }, { ...updated, ...current });
     }, { timeout: 15_000 });
     return { ok: true };
   }

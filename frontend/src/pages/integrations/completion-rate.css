@@ -119,6 +119,18 @@
 .cr-page .cr-preview { background: var(--surface-2); padding: 10px 12px; border-radius: 7px; }
 .cr-preview strong { color: var(--text-primary); }
 .cr-rule > p + p { margin-top: 10px; font-size: .75rem; }
+.cr-stall-rule {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.cr-stall-rule details, .cr-stall-rule details p, .cr-stall-help, .cr-preventive { margin-top: 10px; }
+.cr-stall-rule summary { color: var(--link); cursor: pointer; font-weight: 600; font-size: .8rem; }
+.cr-page .cr-stall-fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  margin: 14px 0 12px;
+}
+.cr-stall-fields:disabled label { color: var(--text-muted); }
 .cr-page .cr-notice { color: var(--amber-text); background: var(--amber-bg); padding: 12px; border-radius: 8px; margin: 10px 0; }
 .cr-actions { justify-content: flex-end; font-size: .8rem; }
 .cr-actions [role=status], .cr-dialog [role=status] { color: var(--green-text); }

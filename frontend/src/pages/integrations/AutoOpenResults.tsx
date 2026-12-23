@@ -98,9 +98,9 @@ export function OpenGuide({ hasCR = false }: { hasCR?: boolean }) {
           'An emergency blocks all or selected stores in a brand. They are skipped while protected.',
           '紧急规则覆盖整个品牌或指定店铺，保护期间跳过。')}</dd></div>
         {hasCR && <div><dt>{l('Protegidas por CR hoy', 'CR protection today', '今日完单率保护')}</dt><dd>{l(
-          'Un cierre por baja tasa de finalización de órdenes (CR) impide la reapertura automática hasta las 04:00 locales.',
-          'A low completion rate (CR) closure prevents automatic reopening until 04:00 local time.',
-          '完单率过低触发关店，自动开店保护持续至当地时间 04:00。')}</dd></div>}
+          'Los cierres por CR bajo, cancelaciones consecutivas o pedidos sin avance impiden reabrir automáticamente hasta las próximas 04:00 locales.',
+          'Closures due to low CR, consecutive cancellations or stalled orders block automatic reopening until the next 04:00 local time.',
+          '因完单率低、连续取消或订单停滞而关闭的店铺，在当地时间下一个 04:00 前不会自动开店。')}</dd></div>}
       </dl>
       <h4>{l('Resultados de una ejecución', 'Run results', '执行结果')}</h4>
       <dl className="ao-glossary">

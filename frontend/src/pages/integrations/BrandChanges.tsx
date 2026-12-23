@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import client from '../../api/client';
 import { zones } from './sftp-api.types';
+import { useCrLanguage } from './cr-language';
 import './brand-changes.css';
 
 type Change = { field: string; previous: unknown; current: unknown };
@@ -34,6 +35,12 @@ function value(field: string, data: unknown) {
 }
 
 export default function BrandChanges({ path }: { path: string }) {
+  const l = useCrLanguage();
+  const stallLabels: Record<string, string> = {
+    crStallClosureEnabled: l('Cierre por pedidos sin avance', 'Stalled-order closure', '订单停滞关店'),
+    crStallMinOrders: l('Pedidos sin avance por tienda', 'Stalled orders per store', '每店停滞订单数'),
+    crStallMinutes: l('Minutos sin avance por pedido', 'Minutes without progress per order', '每笔订单停滞分钟数'),
+  };
   const [page, setPage] = useState(1);
   const query = useQuery({
     queryKey: ['brand-changes', path, page],
@@ -49,7 +56,7 @@ export default function BrandChanges({ path }: { path: string }) {
       <header><strong>{entry.actorEmail}</strong><time dateTime={entry.createdAt}>{timestamp.format(new Date(entry.createdAt))} · CDMX</time></header>
       <table><thead><tr><th>Campo</th><th>Antes</th><th>Después</th></tr></thead>
         <tbody>{entry.changes.map(({ field, previous, current }) => <tr key={field}>
-          <th scope="row">{labels[field] ?? field}</th><td>{value(field, previous)}</td><td>{value(field, current)}</td>
+          <th scope="row">{stallLabels[field] ?? labels[field] ?? field}</th><td>{value(field, previous)}</td><td>{value(field, current)}</td>
         </tr>)}</tbody>
       </table>
     </article>)}

@@ -1,5 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
+import { retryPoolWait } from '../prisma/pool-control';
 import { PrismaService } from '../prisma/prisma.service';
 import { resolveCancellationDetail } from './resolve-cancellation-detail';
 import { CANCELLATION_STATUSES, FINISHED_STATUSES, ORDER_STATUSES, OrderStatus } from './order-status';
@@ -9,6 +11,16 @@ export { BAD_CANCELLATIONS } from './resolve-cancellation-detail';
 export function isTerminal(status: number) {
   return FINISHED_STATUSES.has(status) || status === OrderStatus.CANCEL || CANCELLATION_STATUSES.has(status);
 }
+
+// event_time measures progress for open orders. A late orderNew may supply
+// missing metadata, but a repeat or a duplicate status must not reset its age.
+// Keep terminal handling unchanged, including refinement of generic cancellation.
+export function canAdvanceLifecycle(previous: number, next: number) {
+  if (next === OrderStatus.CREATED) return false;
+  if (!isTerminal(previous)) return next !== previous;
+  return isTerminal(next) && (next !== OrderStatus.CANCEL || previous === OrderStatus.CANCEL);
+}
+
 function timestamp(value: unknown): Date {
   if (!/^\d{1,10}$/.test(String(value))) throw new BadRequestException('Invalid order timestamp');
   const seconds = Number(value);
@@ -16,7 +28,7 @@ function timestamp(value: unknown): Date {
   return new Date(seconds * 1000);
 }
 function id(value: unknown) {
-  if (!/^\d{1,20}$/.test(String(value))) throw new BadRequestException('Invalid order identifier');
+  if ((typeof value !== 'string' && !Number.isSafeInteger(value)) || !/^\d{1,20}$/.test(String(value))) throw new BadRequestException('Invalid order identifier');
   return String(value);
 }
 
@@ -31,7 +43,7 @@ export function parseLifecycle(root: Record<string, any>, appId: string) {
   const status = root.type === 'orderNew' ? 100 : root.type === 'orderCancel' ? 170 : Number(data.delivery_status);
   if (!ORDER_STATUSES.has(status)) throw new BadRequestException('Invalid delivery_status');
   const appShopId = root.app_shop_id ?? info?.shop?.app_shop_id;
-  if (appShopId != null && (typeof appShopId !== 'string' && typeof appShopId !== 'number' || !String(appShopId).trim() || String(appShopId).length > 200)) {
+  if (appShopId != null && (typeof appShopId !== 'string' && !Number.isSafeInteger(appShopId) || !String(appShopId).trim() || String(appShopId).length > 200)) {
     throw new BadRequestException('Invalid app_shop_id');
   }
   return {
@@ -61,29 +73,34 @@ export class CompletionRateOrderService {
 
   async record(applicationId: string, appId: string, root: Record<string, unknown>) {
     const incoming = parseLifecycle(root, appId);
-    // Serialize by application + order: duplicates and out-of-order webhooks
-    // cannot regress a terminal status or create multiple counted orders.
-    await this.prisma.$transaction(async tx => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${applicationId + ':' + incoming.orderId}, 0))`;
-      const key = { applicationId_orderId: { applicationId, orderId: incoming.orderId } };
-      const previous = await tx.completionRateOrder.findUnique({ where: key });
-      if (!previous) {
-        await tx.completionRateOrder.create({ data: { applicationId, ...incoming } });
-        return;
-      }
-      if (previous.appShopId && incoming.appShopId && previous.appShopId !== incoming.appShopId) {
-        throw new BadRequestException('Order shop does not match previous event');
-      }
-      const advance = incoming.eventTime >= previous.eventTime
-        && (!isTerminal(previous.status) || isTerminal(incoming.status))
-        && !(previous.status !== 170 && isTerminal(previous.status) && incoming.status === 170);
-      await tx.completionRateOrder.update({ where: key, data: {
-        appShopId: previous.appShopId ?? incoming.appShopId,
-        didiShopId: previous.didiShopId ?? incoming.didiShopId,
-        createdTime: previous.createdTime ?? incoming.createdTime,
-        ...(advance ? { status: incoming.status, eventTime: incoming.eventTime,
-          terminalTime: previous.terminalTime ?? incoming.terminalTime } : {}),
-      } });
-    });
+    const eligible = [...ORDER_STATUSES].filter(previous => canAdvanceLifecycle(previous, incoming.status));
+    const advance = Prisma.sql`EXCLUDED.event_time >= prior.event_time
+      AND prior.status = ANY(${eligible}::integer[])`;
+
+    // One statement, one connection. PostgreSQL checks the latest row under
+    // the unique-key lock even when two events for the same order arrive together.
+    // Keep updated_at at JS millisecond precision for exact cancellation claims.
+    const affected = await retryPoolWait(() => this.prisma.$executeRaw`
+      INSERT INTO completion_rate_order AS prior
+        (id, application_id, order_id, app_shop_id, didi_shop_id, status,
+         created_time, event_time, terminal_time, updated_at)
+      VALUES
+        (gen_random_uuid(), ${applicationId}::uuid, ${incoming.orderId},
+         ${incoming.appShopId}, ${incoming.didiShopId}, ${incoming.status}::integer,
+         ${incoming.createdTime}::timestamptz, ${incoming.eventTime}::timestamptz,
+         ${incoming.terminalTime}::timestamptz, date_trunc('milliseconds', clock_timestamp()))
+      ON CONFLICT (application_id, order_id) DO UPDATE SET
+        app_shop_id = COALESCE(prior.app_shop_id, EXCLUDED.app_shop_id),
+        didi_shop_id = COALESCE(prior.didi_shop_id, EXCLUDED.didi_shop_id),
+        created_time = COALESCE(prior.created_time, EXCLUDED.created_time),
+        status = CASE WHEN ${advance} THEN EXCLUDED.status ELSE prior.status END,
+        event_time = CASE WHEN ${advance} THEN EXCLUDED.event_time ELSE prior.event_time END,
+        terminal_time = CASE WHEN ${advance} THEN COALESCE(prior.terminal_time, EXCLUDED.terminal_time)
+                             ELSE prior.terminal_time END,
+        updated_at = date_trunc('milliseconds', clock_timestamp())
+      WHERE prior.app_shop_id IS NULL OR EXCLUDED.app_shop_id IS NULL
+         OR prior.app_shop_id = EXCLUDED.app_shop_id
+    `, 1);
+    if (affected === 0) throw new BadRequestException('Order shop does not match previous event');
   }
 }

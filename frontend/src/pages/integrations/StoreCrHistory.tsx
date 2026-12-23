@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import client from '../../api/client';
+import { measuredRate, stalledIds, type StallOrders } from './cr-stall';
+import { useCrLanguage } from './cr-language';
 
 interface Counts {
   id: string; completed: number; cancelled: number; unknown?: number;
-  orderIds: { completed: string[]; cancelled: string[]; unknown: string[] } | null;
+  orderIds: (StallOrders & { completed?: string[]; cancelled?: string[]; unknown?: string[] }) | null;
   completionRate: number | null; minOrders: number;
 }
 interface Run extends Counts {
@@ -43,23 +45,37 @@ function Status({ value, alert = false }: { value: string; alert?: boolean }) {
   return <span className={`cr-pill ${tone}`}>{alert && value === 'sent' ? 'Alerta enviada' : labels[value] ?? value}</span>;
 }
 
-function trigger(row: StoreRecord) {
+function trigger(row: StoreRecord, l: ReturnType<typeof useCrLanguage>) {
+  if (stalledIds(row.orderIds).length) return l('Pedidos sin avance', 'Stalled orders', '订单停滞');
   const low = total(row) >= row.minOrders && row.completionRate != null && row.completionRate < row.threshold;
   const streak = row.consecutiveLimit > 0 && (row.consecutiveCount ?? 0) >= row.consecutiveLimit;
-  if (streak && low) return 'CR bajo y racha';
-  return streak ? 'Cancelaciones consecutivas' : 'CR bajo';
+  if (streak && low) return l('CR bajo y racha', 'Low CR and consecutive cancellations', '低完单率及连续取消');
+  if (streak) return l('Cancelaciones consecutivas', 'Consecutive cancellations', '连续取消');
+  return low ? l('CR bajo', 'Low CR', '完单率低') : l('Sin motivo registrado', 'Reason unavailable', '原因未记录');
+}
+
+function StallThreshold({ ids }: { ids: StallOrders | null }) {
+  const l = useCrLanguage();
+  if (!ids || !stalledIds(ids).length) return null;
+  return <small>{l('Sin avance', 'Stalled', '停滞')}
+    {ids.stallMinimum != null && <> · ≥ {ids.stallMinimum} {l('pedidos', 'orders', '单')}</>}
+    {ids.stallMinutes != null && <> · &gt; {ids.stallMinutes} min</>}</small>;
 }
 
 function StoreRate({ row }: { row: StoreRecord }) {
-  return <><strong>{rate(row.completionRate)}</strong><small>Umbral {row.threshold}%</small>
+  const l = useCrLanguage();
+  return <><strong>{rate(measuredRate(row))}</strong><StallThreshold ids={row.orderIds} />
+    {total(row) > 0 && <small>{l('Umbral', 'Threshold', '阈值')} {row.threshold}%</small>}
     {row.consecutiveLimit > 0 && <small>Racha {row.consecutiveCount} / {row.consecutiveLimit}</small>}</>;
 }
 
 function OrderDialog({ row, title, close }: { row: Counts | StoreRecord; title: string; close: () => void }) {
+  const l = useCrLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
   const [feedback, setFeedback] = useState('');
   useEffect(() => { dialog.current?.showModal(); }, []);
   const ids = row.orderIds;
+  const stalled = stalledIds(ids);
   const consecutive = 'consecutiveCount' in row ? row.consecutiveCount ?? 0 : 0;
   async function copy(values: string[], label: string) {
     try {
@@ -70,7 +86,7 @@ function OrderDialog({ row, title, close }: { row: Counts | StoreRecord; title: 
   function group(label: string, values: string[]) {
     return <section className="cr-id-group">
       <div><h3>{label} · {values.length}</h3>
-        {values.length > 0 && <button className="btn btn-ghost" onClick={() => copy(values, label)}>Copiar IDs</button>}
+        {values.length > 0 && <button className="btn btn-ghost" onClick={() => copy(values, label)}>{l('Copiar IDs', 'Copy IDs', '复制订单号')}</button>}
       </div>
       {values.length > 0 && <ul>{values.map(id => <li key={id}><code>{id}</code></li>)}</ul>}
     </section>;
@@ -81,14 +97,22 @@ function OrderDialog({ row, title, close }: { row: Counts | StoreRecord; title: 
       <button className="btn btn-ghost" onClick={() => dialog.current?.close()}>Cerrar</button>
     </div>
     <div className="cr-dialog-body">
-      <p><strong>CR {rate(row.completionRate)}</strong> · {total(row)} computables · {'threshold' in row ? 'Mínimo para CR' : 'Mínimo'} {row.minOrders}</p>
-      {'threshold' in row && <p>Umbral {row.threshold}% · {row.consecutiveLimit ? `Regla de ${row.consecutiveLimit} consecutivas` : 'Regla de consecutivas desactivada'}</p>}
+      <p><strong>CR {rate(measuredRate(row))}</strong> · {total(row)} {l('computables', 'eligible for CR', '计入完单率')}
+        {total(row) > 0 && <> · {l('Mínimo para CR', 'CR minimum', '完单率最低订单数')} {row.minOrders}</>}</p>
+      {'threshold' in row && !stalled.length && <p>Umbral {row.threshold}% · {row.consecutiveLimit ? `Regla de ${row.consecutiveLimit} consecutivas` : 'Regla de consecutivas desactivada'}</p>}
+      {stalled.length > 0 && <>
+        <StallThreshold ids={ids} />
+        <p>{l('Estos pedidos se evaluaron antes del retiro. No cuentan como cancelaciones ni se incluyen en el CR.',
+          'These orders were evaluated before pickup. They do not count as cancellations or affect CR.',
+          '这些订单在取货前接受检查，不计入取消或完单率。')}</p>
+      </>}
       <div role="status">{feedback}</div>
       {ids ? <>
-        {consecutive > 0 && group('Racha final (incluida en canceladas)', ids.cancelled.slice(0, consecutive))}
-        {group('Canceladas computables', ids.cancelled)}
-        {group('Completadas', ids.completed)}
-        {ids.unknown.length > 0 && group('En clasificación', ids.unknown)}
+        {stalled.length > 0 && group(l('Pedidos sin avance', 'Stalled orders', '停滞订单'), stalled)}
+        {consecutive > 0 && group('Racha final (incluida en canceladas)', (ids.cancelled ?? []).slice(0, consecutive))}
+        {group(l('Canceladas computables', 'Counted cancellations', '计入的取消订单'), ids.cancelled ?? [])}
+        {group(l('Completadas', 'Completed', '已完成'), ids.completed ?? [])}
+        {!!ids.unknown?.length && group(l('En clasificación', 'Awaiting classification', '待分类'), ids.unknown)}
       </> : <p className="cr-notice">IDs no disponibles. Este registro histórico no guardó las órdenes.</p>}
     </div>
   </dialog>;
@@ -103,6 +127,7 @@ const headings = {
 const titles = { alerts: 'Alertas por marca', closures: 'Cierres por tienda', decisions: 'Evaluaciones por tienda' };
 
 export default function StoreCrHistory({ brandId, view }: { brandId: string; view: View }) {
+  const l = useCrLanguage();
   const [input, setInput] = useState('');
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
@@ -127,15 +152,16 @@ export default function StoreCrHistory({ brandId, view }: { brandId: string; vie
   });
   const query = view === 'alerts' ? alerts : stores;
   function orders(row: Counts, title: string) {
+    const stalled = stalledIds(row.orderIds).length;
     return <button className="cr-orders" onClick={() => setDetails({ row, title })}>
-      <strong>{total(row)} · {row.orderIds ? 'Ver IDs' : 'Sin IDs'}</strong>
+      <strong>{stalled ? `${stalled} ${l('sin avance', 'stalled', '笔停滞')}` : total(row)} · {row.orderIds ? l('Ver IDs', 'View IDs', '查看订单号') : l('Sin IDs', 'No IDs', '无订单号')}</strong>
       <small>{row.completed} completadas</small><small>{row.cancelled} canceladas</small>
       {!!row.unknown && <small>{row.unknown} en clasificación</small>}
     </button>;
   }
   const rows = view === 'alerts' ? alerts.data?.map(row => <tr key={row.id}>
     <td data-label="Fin de ventana">{date(row.windowEnd)}</td>
-    <td data-label="CR"><strong>{rate(row.completionRate)}</strong></td>
+    <td data-label="CR"><strong>{rate(measuredRate(row))}</strong></td>
     <td data-label="Órdenes">{orders(row, date(row.windowEnd))}</td>
     <td data-label="Resultado"><Status value={row.status} alert /></td>
     <td data-label="D-Chat">{row.sentAt ? date(row.sentAt) : row.error ? `${row.error} (${row.attempts}/3)` : '—'}</td>
@@ -145,7 +171,7 @@ export default function StoreCrHistory({ brandId, view }: { brandId: string; vie
       <td data-label="Solicitud">{date(row.createdAt)}</td>
       <td data-label="CR y regla"><StoreRate row={row} /></td>
       <td data-label="Órdenes">{orders(row, `${row.shopName} · ${row.appShopId} · ${date(row.evaluatedAt)}`)}</td>
-      <td data-label="Resultado"><Status value={row.status} /><small>{trigger(row)} · Intentos {row.attempts}/3</small>
+      <td data-label="Resultado"><Status value={row.status} /><small>{trigger(row, l)} · {l('Intentos', 'Attempts', '尝试次数')} {row.attempts}/3</small>
         {row.closedAt && <small>{date(row.closedAt)}</small>}{row.error && <small className="cr-error">{row.error}</small>}</td>
       <td data-label="Protección hasta">{['pending', 'closing', 'closed', 'unknown'].includes(row.status) ? date(row.blockedUntil) : '—'}</td>
       <td data-label="D-Chat">{labels[row.notificationStatus] ?? row.notificationStatus}<small>{row.notificationAttempts}/3</small></td>
@@ -155,14 +181,16 @@ export default function StoreCrHistory({ brandId, view }: { brandId: string; vie
       <td data-label="Periodo">{date(row.windowEnd)}<small>Desde {date(row.windowStart)}</small></td>
       <td data-label="CR y regla"><StoreRate row={row} /></td>
       <td data-label="Órdenes">{orders(row, `${row.shop.name ?? row.shop.appShopId} · ${date(row.windowEnd)}`)}</td>
-      <td data-label="Decisión"><Status value={row.reason} />{row.reason === 'closure_requested' && <small>{trigger(row)}</small>}</td>
+      <td data-label="Decisión"><Status value={row.reason} />{row.reason === 'closure_requested' && <small>{trigger(row, l)}</small>}</td>
     </tr>);
   return <section className="cr-history">
     <div className="cr-rule-heading">
       <div><h3>{titles[view]}</h3><p>{view === 'alerts' ? 'Últimos 100 registros' : `Página ${page} · Hasta 100 registros`} · Hora CDMX</p></div>
       {view !== 'alerts' && <input type="search" placeholder="Buscar tienda o ID" aria-label="Buscar tienda o ID" maxLength={200} value={input} onChange={e => setInput(e.target.value)} />}
     </div>
-    <p>CR = completadas ÷ (completadas + cancelaciones computables). Las pendientes de clasificación quedan fuera del cálculo.</p>
+    <p>{l('CR = completadas ÷ (completadas + cancelaciones computables). Los pedidos sin avance y los pendientes de clasificación quedan fuera. Un guion indica que no hay CR calculable.',
+      'CR = completed ÷ (completed + eligible cancellations). Stalled and unclassified orders are excluded. A dash means CR is unavailable.',
+      '完单率 = 已完成订单 ÷（已完成订单 + 计入的取消订单）。停滞和待分类订单均不计入。横线表示无法计算完单率。')}</p>
     {view === 'decisions' && <p>El historial muestra tiendas con actividad y cambios en la evaluación. Los cortes sin cambios no repiten la misma fila.</p>}
     {query.isPending && <p>Cargando historial…</p>}
     {query.isError && <p role="alert">No fue posible cargar el historial. <button className="btn btn-ghost" onClick={() => query.refetch()}>Reintentar</button></p>}
