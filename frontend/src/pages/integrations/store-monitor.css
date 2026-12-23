@@ -18,17 +18,15 @@
 .sm-heading h1 { font-size: 1.65rem; line-height: 1.25; letter-spacing: -.035em; }
 .sm-heading { margin-bottom: 20px; }
 .sm-subtitle { justify-content: flex-start; font-size: .85rem; color: var(--sm-muted); margin-top: 5px; gap: 6px 14px; }
-.sm-link, .sm-chip, .sm-kpi > span, .sm-snapshot > span, .sm-notice { display: inline-flex; gap: 6px; align-items: center; }
+.sm-link, .sm-chip, .sm-kpi > span, .sm-snapshot > span { display: inline-flex; gap: 6px; align-items: center; }
 .sm-link { background: none; border: none; font-size: .82rem; color: var(--link); font-weight: 600; }
 .sm-link:hover { text-decoration: underline; }
 .sm-link svg { width: 14px; }
 .sm-actions .btn { padding: 9px 14px; }
 .sm-actions .btn-ghost, .sm-reset { background: var(--surface); border-color: var(--sm-line); }
-.sm-guide, .sm-warning, .sm-notice { padding: 12px 16px; font-size: .84rem; line-height: 1.65; border-radius: 10px; }
-.sm-guide, .sm-notice { background: var(--blue-bg); color: var(--blue-text); }
-.sm-guide, .sm-warning { margin-bottom: var(--sm-gap); }
+.sm-guide, .sm-warning { padding: 12px 16px; font-size: .84rem; line-height: 1.65; border-radius: 10px; margin-bottom: var(--sm-gap); }
+.sm-guide { background: var(--blue-bg); color: var(--blue-text); }
 .sm-warning { background: var(--red-bg); color: var(--red-text); }
-.sm-notice { width: 100%; margin-top: var(--sm-gap); gap: 10px; }
 .sm-filters {
   display: grid; grid-template-columns: minmax(245px, 1.65fr) minmax(135px,.72fr) 1.1fr 1fr minmax(143px,.68fr) 38px;
   gap: 10px; margin-bottom: var(--sm-gap);
@@ -63,8 +61,9 @@
 .sm-bar span { background: var(--bar); min-width: 2px; }
 .sm-overview > .sm-bar { margin: 14px 0 12px; }
 .sm-snapshot { color: var(--sm-muted); font-size: .79rem; }
-.sm-snapshot b { color: var(--text-secondary); font-weight: 600; }
-.sm-snapshot .sm-closed-detail { flex-wrap: wrap; gap: 3px 8px; }
+.sm-snapshot > span { flex-wrap: wrap; row-gap: 3px; }
+.sm-snapshot b { color: var(--text-secondary); font-weight: 600; white-space: nowrap; }
+.sm-snapshot .sm-closed-detail { column-gap: 8px; }
 .sm-closed-detail span + span { border-inline-start: 1px solid var(--sm-line); padding-inline-start: 8px; }
 .sm-code { white-space: nowrap; }
 .sm-snapshot svg { width: 13px; }
