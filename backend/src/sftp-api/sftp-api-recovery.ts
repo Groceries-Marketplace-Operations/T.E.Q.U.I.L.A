@@ -21,8 +21,8 @@ export async function recoverableFiles(
   if (run.trigger === 'recovery' && !sourceId) return result;
   const times = new Map(eligible.map(file => [file.name, file.modifyTime]));
   const candidates = known.filter(m => m.runId && m.runId !== run.id && (!sourceId || m.runId === sourceId)
-    && (m.status === 'needs_review' || m.status === 'failed')
-    && m.fileHash && m.modifiedAt && m.modifiedAt.getTime() === times.get(m.fileName));
+    && (m.status === 'read_pending' || (m.fileHash && ['needs_review', 'failed', 'partial_failure'].includes(m.status)))
+    && m.modifiedAt && m.modifiedAt.getTime() === times.get(m.fileName));
   if (!candidates.length) return result;
 
   // Upload history is compacted after 72 hours. Never infer "unsent" from

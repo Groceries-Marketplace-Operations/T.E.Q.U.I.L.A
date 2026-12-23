@@ -67,6 +67,8 @@ Cada minuto, Tequila revisa las lecturas programadas que terminaron con **Error*
 
 Para recuperar un archivo, Tequila verifica que siga disponible y vigente, que coincidan su contenido y la configuración de la regla, que el modo de carga sea el original (Full o Delta) y que no exista un intento de envío previo de menú o stock. Una consulta de autenticación por sí sola no cuenta como envío de datos. El reporte del archivo recuperado indica la ejecución de origen. Los archivos sustituidos por información más reciente se muestran como **Sustituido por archivo reciente**.
 
+Si el canal se corta durante la descarga inicial, **Lectura pendiente** conserva el nombre y la hora de modificación. En la próxima lectura del mismo modo se exige esa misma fecha, se comprueban el tamaño y la fecha durante la descarga y se valida el contenido completo antes de enviarlo. Si la tienda ya recibió un envío posterior, se omite el archivo. Cuando un archivo incluye varias tiendas, basta con que una haya recibido datos más recientes para omitir el archivo completo.
+
 ### Cómo interpretar el historial
 
 - Un archivo **sin intento de envío** quedó pendiente antes de preparar la primera carga de menú o stock. Si reúne las condiciones anteriores, Tequila puede recuperarlo sin que tengas que eliminar su registro.

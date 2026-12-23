@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { Writable } from 'node:stream';
 import SftpClient = require('ssh2-sftp-client');
 import { decrypt, encrypt } from '../common/crypto.util';
-import { connectAndListSftp } from './sftp-api-connect';
+import { connectAndListSftp, isTransientSftpError } from './sftp-api-connect';
 import { recoverableFiles } from './sftp-api-recovery';
 import { PrismaService } from '../prisma/prisma.service';
 import { DIDI_BASE, parseJsonKeepingIds } from '../queue/handlers/didi-food.util';
@@ -141,12 +141,23 @@ export class SftpApiProcessor extends WorkerHost {
             else { chunks.push(Buffer.from(chunk)); callback(); }
           } });
           const path = posix.join(rootPath, entry.name);
-          await client.get(path, destination);
-          const after = await client.stat(path);
+          let after: SftpClient.FileStats;
+          try {
+            await client.get(path, destination);
+            after = await client.stat(path);
+          } catch (error) {
+            if (!isTransientSftpError(error)) throw error;
+            // This file never reached validation. Retain its source and mtime
+            // for the same ordering protections as an interrupted upload.
+            if (claimed) await this.completeFile(rule.id, entry.name, 'read_pending', safeError(error));
+            failed++;
+            continue;
+          }
           if (after.size !== entry.size || after.modifyTime !== entry.modifyTime || bytes !== entry.size) throw new Error(`${entry.name} cambió durante la lectura`);
           const buffer = Buffer.concat(chunks);
           const fileHash = hash(buffer);
-          if (pending && (fileHash !== pending.marker.fileHash || Date.now() - entry.modifyTime > maxAge)) {
+          if (pending && ((pending.marker.fileHash !== null && fileHash !== pending.marker.fileHash)
+            || Date.now() - entry.modifyTime > maxAge)) {
             skipped++; continue;
           }
           const content = decodeFile(buffer, rule);

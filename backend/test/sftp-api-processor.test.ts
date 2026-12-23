@@ -165,6 +165,45 @@ for (const reason of ['changed', 'config', 'later', 'lost claim', 'expired after
   });
 }
 
+test('a dropped download records an unsent read and other stores still run', async () => {
+  const h = harness('delta', { files: [{ name: '0043.csv' }, { name: '0044.csv' }] });
+  const read = SftpClient.prototype.get;
+  mock.method(SftpClient.prototype, 'get', async function (this: SftpClient, file: string, dest: any) {
+    if (file.endsWith('0043.csv')) throw new Error('get: Keepalive timeout');
+    return read.call(this, file, dest);
+  });
+  try {
+    await h.processor.process({ data: { runId: 'run' } } as any);
+    assert.equal(h.run.status, 'partial_failure');
+    assert.equal(h.records[0].status, 'read_pending');
+    assert.deepEqual(h.uploads.map(u => u.shopId), ['0044']);
+  } finally { mock.restoreAll(); }
+});
+
+test('a failed download is read again only with matching mtime and no later update', async () => {
+  const h = interruptedFiles();
+  for (const row of h.records) Object.assign(row, { status: 'read_pending', fileHash: null });
+  h.files[1].modified += 1000;
+  try {
+    await h.process();
+    assert.deepEqual(h.paths.get, ['/upload/0043.csv']);
+    assert.equal(h.records[0].status, 'processed');
+    assert.equal(h.records[0].fileHash.length, 64);
+    assert.equal(h.records[1].status, 'read_pending');
+  } finally { mock.restoreAll(); }
+});
+
+test('a partial run cannot replay a partially sent file, including after a rename error', async () => {
+  const h = interruptedFiles();
+  for (const row of h.records) row.status = 'partial_failure';
+  h.writes.push({ runId: 'prior', fileName: '0044.csv', shopId: '0044', status: 'accepted', run: h.source });
+  try {
+    await h.process();
+    assert.deepEqual(h.paths.get, ['/upload/0043.csv']);
+    assert.equal(h.records[1].runId, 'prior');
+  } finally { mock.restoreAll(); }
+});
+
 test('a shop code used by two brands of the same SFTP cannot be uploaded', async () => {
   const h = harness('full', { files: [
     { name: 'mixed.csv', content: '0043|001|Pan|10|2\n0044|002|Agua|12|3' },

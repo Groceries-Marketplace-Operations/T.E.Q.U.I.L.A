@@ -8,11 +8,11 @@ const transientCodes = new Set([
   '6', '7', // SSH_FX_NO_CONNECTION, SSH_FX_CONNECTION_LOST
 ]);
 
-function isTransient(error: unknown): boolean {
+export function isTransientSftpError(error: unknown): boolean {
   const { code, message = '' } = (error ?? {}) as { code?: string | number; message?: string };
   if (/authenticat|permission denied|access denied|host key|no such file/i.test(message)) return false;
   return transientCodes.has(String(code)) ||
-    /keepalive timeout|timed out while waiting for handshake|unexpected (?:end|close) event|connection (?:lost|reset)/i.test(message);
+    /keepalive timeout|timed out while waiting for handshake|unexpected (?:end|close) event|connection (?:lost|reset)|no sftp connection/i.test(message);
 }
 
 // The SSH readyTimeout ends at authentication. Opening the SFTP channel and
@@ -42,7 +42,7 @@ export async function connectAndListSftp(
       // underlying SSH socket, without waiting on a stalled close handshake.
       void client.end().catch(() => undefined);
       (client as SftpClient & { client?: { destroy(): void } }).client?.destroy();
-      if (attempt >= maxAttempts || !isTransient(error)) throw error;
+      if (attempt >= maxAttempts || !isTransientSftpError(error)) throw error;
       await delay(2_000 * 2 ** (attempt - 1) + Math.floor(Math.random() * 1_000));
       await ensureRunning?.();
     }
