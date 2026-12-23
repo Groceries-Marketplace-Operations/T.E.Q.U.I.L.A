@@ -12,7 +12,7 @@ import { Queue } from 'bullmq';
 import { createHash } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { DidiStoreBindingCoordinator } from './didi-store-binding-coordinator.service';
-import { DidiStoreBindingsService } from './didi-store-bindings.service';
+import { BindRegistrationBrand, DidiStoreBindingsService } from './didi-store-bindings.service';
 import {
   CreateDidiStoreBindingExecutionDto,
   CreateQuickUnbindStoresDto,
@@ -22,6 +22,11 @@ import {
 import { exactConfirmation, redactSensitiveText } from './didi-store-bindings.util';
 
 const ACTIVE_STATUSES: AutoOpenStatus[] = [AutoOpenStatus.pending, AutoOpenStatus.running];
+
+export interface BindRegistration extends BindRegistrationBrand {
+  applicationId: string;
+  createdOrdinals: ReadonlySet<number>;
+}
 
 const executionInclude = {
   application: {
@@ -99,6 +104,10 @@ export class DidiStoreBindingExecutionsService implements OnModuleInit {
         : new Set(dto.shops.map(shop => shop.remotePageNo)).size;
       try {
         return await this.prisma.$transaction(async tx => {
+          const registration = prepared.registrationBrand;
+          const createdIds = new Set(registration
+            ? await this.bindings.registerMissingShops(tx, prepared.application, registration, dto.shops, actorId)
+            : []);
           const execution = await tx.didiStoreBindingExecution.create({
             data: {
               idempotencyKey: dto.idempotencyKey,
@@ -139,10 +148,20 @@ export class DidiStoreBindingExecutionsService implements OnModuleInit {
                 environment: prepared.environment,
                 totalShops: dto.shops.length,
                 batchFingerprint: prepared.batchFingerprint,
+                ...(registration ? { registrationBrand: registration } : {}),
                 reason: dto.reason?.trim() || undefined,
                 productionAcknowledged: prepared.environment === 'production' ? true : undefined,
               } as Prisma.InputJsonValue,
-              after: { status: AutoOpenStatus.pending },
+              after: {
+                status: AutoOpenStatus.pending,
+                ...(registration ? {
+                  registeredShops: createdIds.size,
+                  // The worker can recover these after a restart. Ordinals are
+                  // immutable and avoid duplicating up to 7,000 external IDs.
+                  registeredOrdinals: dto.shops.flatMap((shop, index) =>
+                    createdIds.has(shop.shopId) ? [index + 1] : []),
+                } : {}),
+              },
             },
           });
           return tx.didiStoreBindingExecution.findUniqueOrThrow({
@@ -186,6 +205,26 @@ export class DidiStoreBindingExecutionsService implements OnModuleInit {
       }
     }
     return { execution: this.publicExecution(created) };
+  }
+
+  async registrationForBind(executionId: string, applicationId: string): Promise<BindRegistration | undefined> {
+    const audit = await this.prisma.accessControlAudit.findFirst({
+      where: { scopeType: 'didi_store_binding_mass', scopeKey: executionId },
+      select: { before: true, after: true },
+    });
+    const before = audit?.before as Prisma.JsonObject | undefined;
+    if (!before || before.applicationId !== applicationId || before.action !== 'bind') {
+      throw new ConflictException('No se pudo verificar la aplicación confirmada para Bind.');
+    }
+    const brand = before.registrationBrand as Prisma.JsonObject | undefined;
+    if (brand === undefined) return;
+    const ordinals = (audit?.after as Prisma.JsonObject | undefined)?.registeredOrdinals;
+    if (!brand || typeof brand.id !== 'string' || typeof brand.brandId !== 'string'
+      || !Array.isArray(ordinals) || !ordinals.every((value): value is number =>
+        typeof value === 'number' && Number.isInteger(value) && value > 0)) {
+      throw new ConflictException('No se pudo verificar el registro de tiendas de este Bind.');
+    }
+    return { id: brand.id, brandId: brand.brandId, applicationId, createdOrdinals: new Set(ordinals) };
   }
 
   async createQuickUnbind(dto: CreateQuickUnbindStoresDto, actorId: string, actorRoles: AccountRole[]) {
@@ -419,6 +458,7 @@ export class DidiStoreBindingExecutionsService implements OnModuleInit {
     return createHash('sha256').update(JSON.stringify({
       applicationId: dto.applicationId,
       action: dto.action,
+      registrationBrandId: dto.registrationBrandId,
       shops: dto.shops.map(shop => ({
         shopId: shop.shopId,
         appShopId: shop.appShopId,

@@ -14,6 +14,7 @@ import {
   Matches,
   Max,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { DidiStoreBindingAction, DidiStoreBindingItemStatus } from '@prisma/client';
@@ -153,6 +154,11 @@ export class CreateDidiStoreBindingExecutionDto {
 
   @IsEnum(DidiStoreBindingAction)
   action!: DidiStoreBindingAction;
+
+  // Reject explicit null and non-UUIDs instead of falling back to ordinary Bind.
+  @ValidateIf((_dto, value) => value !== undefined)
+  @IsUUID()
+  registrationBrandId?: string;
 
   @IsArray()
   @ArrayMinSize(1)

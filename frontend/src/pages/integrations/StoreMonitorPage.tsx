@@ -6,6 +6,7 @@ import Paginator from '../../components/ui/Paginator';
 import SearchableSelect from '../../components/ui/SearchableSelect';
 import { intlLocaleForLang, useLang, useT } from '../../i18n';
 import { monitorCopy, type MonitorLabel } from './store-monitor-copy';
+import { monitorMetrics } from './store-monitor-metrics';
 import './store-monitor.css';
 
 const states = ['open', 'closed', 'protected', 'unknown'] as const;
@@ -16,6 +17,7 @@ interface Report {
   lastVerified: string | null;
   liveStores: number;
   counts: Counts;
+  closedByRejection: number;
   groups: (Counts & { key: string; name: string })[];
   brands: { id: string; name: string }[];
   cities: string[];
@@ -82,6 +84,7 @@ export default function StoreMonitorPage() {
     placeholderData: keepPreviousData,
   });
   const { data, isFetching, isError, isPlaceholderData } = report;
+  const metrics = data && monitorMetrics(data);
   const dirty = Boolean(filters.country || filters.brandId || filters.city || search || filters.state || filters.hours !== initial.hours);
   const number = new Intl.NumberFormat(locale).format;
   const percent = new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 }).format;
@@ -127,7 +130,7 @@ export default function StoreMonitorPage() {
           </button>
         </div>
       </div>
-      {help && <section className="sm-guide">{(['about', 'about2', 'about3'] as const).map(key => <p key={key}>{label(key)}</p>)}</section>}
+      {help && <section className="sm-guide">{(['about', 'aboutVerification', 'about2', 'about3'] as const).map(key => <p key={key}>{label(key)}</p>)}</section>}
       {(isError || downloadError) && <div className="sm-warning" role="alert">{label(isError ? 'error' : 'exportError')}</div>}
       <div className="sm-filters">
         <label className="sm-search">
@@ -151,18 +154,18 @@ export default function StoreMonitorPage() {
         <button className="sm-reset" title={label('clear')} aria-label={label('clear')} disabled={!dirty} onClick={reset}><Icon name="clear" /></button>
       </div>
       {!data && !isError && <div className="sm-empty" role="status">{label('loading')}</div>}
-      {data && <div className={isPlaceholderData ? 'sm-changing' : ''} aria-busy={isFetching}>
+      {data && metrics && <div className={isPlaceholderData ? 'sm-changing' : ''} aria-busy={isFetching}>
         <section className="sm-surface sm-overview" aria-label={label('distribution')}>
           <div className="sm-totals">
             <button className="sm-kpi sm-total" aria-pressed={!filters.state} onClick={() => update({ state: undefined })}>
               <span>{label('all')}</span>
               <strong>{number(data.counts.total)}</strong>
-              <small>{data.counts.total ? percent((data.counts.open + data.counts.closed) / data.counts.total) : '—'} {label('verified')}</small>
+              <small>{data.counts.total ? percent(metrics.verified / data.counts.total) : '—'} {label('verified')}</small>
             </button>
             {states.map(s => <button key={s} className={'sm-kpi sm-' + s} aria-pressed={filters.state === s}
               onClick={() => update({ state: filters.state === s ? undefined : s })}>
               <span><Icon name={s} />{label(s)}</span>
-              {(s === 'open' || s === 'closed') && !data.lastVerified
+              {(s === 'open' && !data.lastVerified) || (s === 'closed' && !metrics.showClosed)
                 ? <strong>—</strong>
                 : <><strong>{number(data.counts[s])}</strong>
                   <small>{data.counts.total ? percent(data.counts[s] / data.counts.total) : '—'}</small></>}
@@ -170,6 +173,11 @@ export default function StoreMonitorPage() {
           </div>
           <Distribution counts={data.counts} />
           <div className="sm-snapshot">
+            {data.counts.closed > 0 && <span className="sm-closed-detail">
+              <b>{label('closed')}</b>
+              <span>{number(metrics.verifiedClosed)} {label('closedVerified')}</span>
+              <span>{number(metrics.rejected)} {label('closedRejected')}</span>
+            </span>}
             <span>{label('checked')} <b>{data.lastVerified ? time(new Date(data.lastVerified)) : '—'}</b></span>
             <span><Icon name="refresh" /> {label('minute')} · {label('snapshot')} <b>{time(new Date(data.asOf))}</b></span>
           </div>
@@ -210,7 +218,7 @@ export default function StoreMonitorPage() {
                   <td><b>{row.name || row.shopId}</b><div className="sm-ids"><span>Shop ID {row.shopId}</span><span>App Shop ID {row.appShopId}</span></div></td>
                   <td><b>{row.brandName}</b><small>{row.country}{row.city && ' · ' + row.city}</small></td>
                   <td><span className={'sm-chip sm-' + row.state}>{label(`${row.state}One`)}</span>
-                    <small>{label(row.reason)}{row.code && ' · ' + row.code}</small></td>
+                    <small>{label(row.reason)}{row.code && <> · <span className="sm-code">{label('code')} {row.code}</span></>}</small></td>
                   <td title={row.poolName || undefined}>{row.recordedAt
                     ? <><time dateTime={row.recordedAt}>{time(new Date(row.recordedAt))}</time><small>{age(row.recordedAt)}</small></> : '—'}</td>
                 </tr>)}</tbody>

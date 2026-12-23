@@ -699,9 +699,31 @@ if [ "$failed_filter_migration" -gt 0 ]; then
     npx prisma migrate resolve --rolled-back 20261015005000_didi_order_webhook_filter_indexes \
       --schema=./prisma/schema.prisma
 fi
-docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T guaro-db \
-  sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
-  < prisma/migrations/20261016020000_didi_order_webhook_financials/migration.sql
+# Even ALTER TABLE ADD COLUMN IF NOT EXISTS locks active order tables. Pre-apply
+# the expansion only on its first deployment, before creating the online indexes.
+financials_path='prisma/migrations/20261016020000_didi_order_webhook_financials/migration.sql'
+financials_checksum="$(sha256sum "$financials_path")"
+financials_checksum="${financials_checksum%% *}"
+financials_state="$(docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T guaro-db \
+  sh -c 'psql -X -At -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+SELECT CASE WHEN count(*) = 0 THEN 'pending'
+            WHEN count(*) = 1 AND count(finished_at) = 1 THEN max(checksum)
+            ELSE 'invalid' END
+FROM _prisma_migrations
+WHERE migration_name = '20261016020000_didi_order_webhook_financials' AND rolled_back_at IS NULL;
+SQL
+)"
+case "$financials_state" in
+  "$financials_checksum")
+    echo "Verified applied webhook financials migration. Skipping duplicate table locks." ;;
+  pending)
+    docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T guaro-db \
+      sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+      < "$financials_path" ;;
+  *)
+    echo "Cannot verify webhook financials migration. Aborting before modifying order tables." >&2
+    exit 1 ;;
+esac
 docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T \
   -e PGOPTIONS='-c max_parallel_maintenance_workers=0' guaro-db \
   sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \

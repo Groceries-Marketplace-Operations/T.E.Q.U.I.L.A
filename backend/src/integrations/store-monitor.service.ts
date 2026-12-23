@@ -58,6 +58,13 @@ function classify(row: Store, cutoff: number): { state: State; reason: string } 
   if (row.recordedAt.getTime() < cutoff) return { state: 'unknown', reason: 'stale' };
   if (row.outcome === 'opened' && row.reason === 'biz_open') return { state: 'open', reason: row.reason };
   if (row.outcome === 'closed' && row.reason === 'biz_closed') return { state: 'closed', reason: row.reason };
+  // Operations treats an explicit refusal to open as closed. Keep it separate
+  // from a read of biz_status. HTTP errors, throttling, and missing authorization
+  // provide no store decision, even if the write step recorded a failure.
+  if (row.outcome === 'failed' && row.reason === 'request' && row.code
+    && /^-?[1-9]\d*$/.test(row.code) && row.code !== '10005' && row.code !== '10101') {
+    return { state: 'closed', reason: 'opening_rejected' };
+  }
   if (row.outcome === 'cr' || row.outcome === 'emergency') return { state: 'unknown', reason: 'previous_' + row.outcome };
   if (row.outcome === 'pending') return { state: 'unknown', reason: 'pending' };
   const reason = row.reason && !['biz_open', 'biz_closed'].includes(row.reason) ? row.reason : 'unverified';
@@ -66,8 +73,9 @@ function classify(row: Store, cutoff: number): { state: State; reason: string } 
 
 function publicRow(row: Store, result: ReturnType<typeof classify>) {
   const { brandId, brandName, country, shopId, appShopId, city, name, recordedAt, poolName } = row;
+  const showCode = result.reason === 'opening_rejected' || (result.state === 'unknown' && result.reason !== 'stale');
   return { brandId, brandName, country, shopId, appShopId, city, name, recordedAt, poolName,
-    code: result.state === 'unknown' && result.reason !== 'stale' ? row.code : null, ...result };
+    code: showCode ? row.code : null, ...result };
 }
 
 const priority: Record<State, number> = { closed: 0, unknown: 1, protected: 2, open: 3 };
@@ -82,6 +90,7 @@ function report(snapshot: Snapshot, query: StoreMonitorQuery) {
   const groups = new Map<string, ReturnType<typeof totals> & { key: string; name: string }>();
   const matches: { row: Store; result: ReturnType<typeof classify> }[] = [];
   let lastVerified: Date | null = null;
+  let closedByRejection = 0;
   let liveStores = 0;
   for (const row of stores) {
     if (query.country && row.country !== query.country) continue;
@@ -93,7 +102,9 @@ function report(snapshot: Snapshot, query: StoreMonitorQuery) {
     if (row.live) liveStores++;
     const result = classify(row, cutoff);
     const state = result.state;
-    if ((state === 'open' || state === 'closed') && row.recordedAt && (!lastVerified || row.recordedAt > lastVerified)) {
+    if (state === 'closed' && result.reason === 'opening_rejected') closedByRejection++;
+    if ((result.reason === 'biz_open' || result.reason === 'biz_closed')
+      && row.recordedAt && (!lastVerified || row.recordedAt > lastVerified)) {
       lastVerified = row.recordedAt;
     }
     counts.total++;
@@ -109,7 +120,7 @@ function report(snapshot: Snapshot, query: StoreMonitorQuery) {
     bucket[state]++;
     if (!query.state || query.state === state) matches.push({ row, result });
   }
-  // Show confirmed closures first. Within each state prefer the most recent evidence.
+  // Show closed stores first. Within each state prefer the most recent evidence.
   matches.sort((a, b) => priority[a.result.state] - priority[b.result.state]
     || (b.row.recordedAt?.getTime() ?? 0) - (a.row.recordedAt?.getTime() ?? 0)
     || a.row.shopId.localeCompare(b.row.shopId));
@@ -119,7 +130,7 @@ function report(snapshot: Snapshot, query: StoreMonitorQuery) {
   return {
     download: () => matches.map(({ row, result }) => publicRow(row, result)),
     response: {
-      asOf, lastVerified, liveStores, counts, page, pageSize, total: matches.length,
+      asOf, lastVerified, liveStores, counts, closedByRejection, page, pageSize, total: matches.length,
       brands: Array.from(brands, ([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name)),
       cities: [...cities].sort((a, b) => a.localeCompare(b)),
       groups: [...groups.values()].filter(g => g[metric] > 0)

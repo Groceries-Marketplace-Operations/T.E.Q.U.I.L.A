@@ -26,6 +26,7 @@ const states: Record<string, [string, string, string]> = {
 const reasons: Record<string, string> = {
   biz_open: 'DiDi confirmó que estaba abierta',
   biz_closed: 'DiDi confirmó que estaba cerrada',
+  opening_rejected: 'DiDi rechazó la apertura. Cierre inferido.',
   emergency: 'Emergencia activa',
   cr: 'Protección de CR activa',
   stale: 'Registro fuera de la ventana elegida',
@@ -80,7 +81,7 @@ export async function storeMonitorWorkbook(rows: readonly ExportRow[], asOf: Dat
   const info = sheet.addRow([
     'Tequila   /   Monitor de tiendas', null, 'Corte · ' + cdmx.format(asOf) + ' CDMX', null,
     'Ventana de ' + hours + ' h   ·   ' + rows.length + (rows.length === 1 ? ' tienda' : ' tiendas'), null, null,
-    'La última verificación de Auto Open no refleja cambios posteriores.',
+    'Cerrada incluye aperturas rechazadas. Consulta el motivo de cada tienda.',
   ]);
   for (const range of ['A1:B1', 'C1:D1', 'E1:G1', 'H1:L1']) sheet.mergeCells(range);
   info.height = 30;
