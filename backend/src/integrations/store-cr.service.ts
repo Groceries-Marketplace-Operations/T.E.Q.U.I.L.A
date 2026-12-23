@@ -346,9 +346,8 @@ export class StoreCrService {
     const row = await this.prisma.storeCrClosure.findUnique({ where: { id } });
     if (!row || !['pending', 'failed', 'unknown'].includes(row.status) || row.attempts >= 3 || row.blockedUntil <= new Date()) return;
     const attempt = row.attempts + 1;
-    const claimed = await this.prisma.storeCrClosure.updateMany({ where: { id, status: row.status, attempts: row.attempts },
-      data: { status: 'closing', attempts: { increment: 1 }, error: null } });
-    if (!claimed.count) return;
+    const expected = { id, status: row.status, attempts: row.attempts, updatedAt: row.updatedAt };
+    let claimed = false;
     let attempted: Prisma.StoreCrClosureUpdateManyMutationInput | undefined;
     const priorUnknown = row.status === 'unknown';
     try {
@@ -358,6 +357,12 @@ export class StoreCrService {
       const stall = stallEvidence(row.orderIds);
       // For crash recovery or a new attempt, never reuse a past status check.
       const proof = stall && (prepared?.proof ?? await verifyStall(token, stall, row.appShopId, row.operationalStart));
+      // A crash during authentication or detail checks cannot have issued an OFF.
+      // Claim only once ready and only if the same decision is still current.
+      const claim = await this.prisma.storeCrClosure.updateMany({ where: expected,
+        data: { status: 'closing', attempts: { increment: 1 }, error: null } });
+      if (!claim.count) return;
+      claimed = true;
       await this.prisma.$transaction(async tx => {
         const started = Date.now();
         await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
@@ -401,7 +406,8 @@ export class StoreCrService {
         } });
       }, { maxWait: 5_000, timeout: 25_000 });
     } catch {
-      await this.prisma.storeCrClosure.updateMany({ where: { id, status: 'closing', attempts: attempt }, data: {
+      await this.prisma.storeCrClosure.updateMany({ where: claimed ? { id, status: 'closing', attempts: attempt } : expected, data: {
+        ...(!claimed && { attempts: { increment: 1 } }),
         ...attempted,
         status: attempted || priorUnknown ? 'unknown' : 'failed',
         error: attempted || priorUnknown ? 'Resultado remoto sin confirmar; Auto Open permanece bloqueado hasta terminar el día operativo' : 'No fue posible autenticar o preparar el cierre',

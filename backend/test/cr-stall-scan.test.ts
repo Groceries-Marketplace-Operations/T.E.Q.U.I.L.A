@@ -95,8 +95,9 @@ test('PostgreSQL scans and rechecks only inactive orders in the configured store
 
     const clock = t.mock.method(Date, 'now', () => +now);
     try {
-      const proof: StallProof = { checkedAt: +now, evidence: mx };
+      const proof: StallProof = { checkedAt: +now, evidence: mx, remoteStatus: new Map(mx.stalled.map(id => [id, 200])) };
       assert.deepEqual((await recheckStall(tx, proof, mx))?.stalled.sort(), mx.stalled);
+      assert.equal(await recheckStall(tx, { ...proof, remoteStatus: new Map(mx.stalled.map(id => [id, 130])) }, mx), null);
       assert.equal(await recheckStall(tx, { ...proof, checkedAt: +now - 40_001 }, mx), null);
       assert.equal(await recheckStall(tx, proof, { ...mx, appShopId: '7' }), null);
       const duplicate = { ...proof, evidence: { ...mx, stalled: [mx.stalled[0], mx.stalled[0], mx.stalled[1]] } };

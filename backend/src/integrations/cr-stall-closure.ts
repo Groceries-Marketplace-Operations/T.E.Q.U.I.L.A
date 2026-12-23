@@ -99,6 +99,7 @@ export async function verifyStall(token: string, source: StallEvidence, appShopI
   const cutoff = new Date(checkedAt - stallMinutes * 60_000);
   const signal = AbortSignal.timeout(25_000);
   const verified: string[] = [];
+  const remoteStatus = new Map<string, number>();
   let unavailable = false;
   for (let i = 0; i < ids.length && verified.length < stallMinimum; i += 3) {
     const batch = await Promise.all(ids.slice(i, i + 3).map(async id => {
@@ -109,7 +110,9 @@ export async function verifyStall(token: string, source: StallEvidence, appShopI
         const response = await fetch(url, { signal, redirect: 'error' });
         const body = parseJsonKeepingIds(await response.text());
         if (!response.ok || body?.errno !== 0 || !body.data) throw new Error('Unavailable');
-        return detailStillStalled(body.data, id, stallShopId, appShopId, cutoff, start) ? id : null;
+        if (!detailStillStalled(body.data, id, stallShopId, appShopId, cutoff, start)) return null;
+        remoteStatus.set(id, Number(body.data.status));
+        return id;
       } catch { unavailable = true; return null; }
     }));
     for (const id of batch) if (id) verified.push(id);
@@ -119,7 +122,7 @@ export async function verifyStall(token: string, source: StallEvidence, appShopI
     if (unavailable) throw new Error('Cannot verify enough inactive orders with DiDi');
     return null;
   }
-  return { checkedAt, evidence: { stalled: verified, stallMinimum, stallMinutes, stallShopId } };
+  return { checkedAt, remoteStatus, evidence: { stalled: verified, stallMinimum, stallMinutes, stallShopId } };
 }
 
 export type StallProof = NonNullable<Awaited<ReturnType<typeof verifyStall>>>;
@@ -134,8 +137,14 @@ export async function recheckStall(db: Prisma.TransactionClient, proof: StallPro
   const rows = await db.completionRateOrder.findMany({
     where: { applicationId: scope.applicationId, appShopId: scope.appShopId, didiShopId: evidence.stallShopId,
       terminalTime: null, orderId: { in: evidence.stalled }, status: { in: beforePickup },
-      createdTime: window, eventTime: window }, select: { orderId: true },
+      createdTime: window, eventTime: window }, select: { orderId: true, status: true },
   });
-  if (rows.length < evidence.stallMinimum) return null;
-  return { ...evidence, stalled: rows.map(row => row.orderId) };
+  const stalled = rows.filter(row => {
+    const status = proof.remoteStatus.get(row.orderId);
+    // A different courier stage could be a missing recent webhook. Store acceptance
+    // is a separate clock, already checked against shop_confirm_time in the detail.
+    return status === row.status || status === OrderStatus.STORE_ACCEPTED;
+  }).map(row => row.orderId);
+  if (stalled.length < evidence.stallMinimum) return null;
+  return { ...evidence, stalled };
 }

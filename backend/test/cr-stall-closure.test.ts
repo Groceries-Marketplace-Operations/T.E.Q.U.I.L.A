@@ -27,6 +27,7 @@ test('strictly older than the threshold, exact shop and order IDs, only before p
   for (const patch of [{ order_id: stalled[1] }, { shop: null }, { shop: { shop_id: stallShopId, app_shop_id: '503' } },
     { shop: { shop_id: stalled[2], app_shop_id: '0503' } }, { cancel_time: 1000 }, { complete_time: 1000 },
     { order_timing: true }, { order_timing: undefined }, { create_time: +start / 1000 - 1 },
+    { complete_time: null }, { cancel_time: '' }, { status: 100, shop_confirm_time: null },
     { shop_confirm_time: +cutoff / 1000 }, { shop_confirm_time: +cutoff / 1000 + 5 }, { shop_confirm_time: 0 },
     { status: undefined }]) assert.equal(check(patch), false, JSON.stringify(patch));
   assert.equal(check({ shop_confirm_time: +cutoff / 1000 - 1 }), true);
@@ -62,7 +63,7 @@ function harness(t: TestContext) {
       assert.equal(where.eventTime.lt.getTime(), +cutoff);
       state.localChecks++;
       const ids = state.stopAfterClaim && state.localChecks > 1 ? stalled.slice(1) : stalled;
-      return ids.map(orderId => ({ orderId }));
+      return ids.map(orderId => ({ orderId, status: 120 }));
     } },
     storeCrClosure: {
       findUnique: async () => state.row && { ...state.row },
