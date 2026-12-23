@@ -8,6 +8,7 @@ import type { AutoOpenCapabilities, AutoOpenPool, Webhook, Brand, Country } from
 import AutoOpenPoolStoresExplorer from './AutoOpenPoolStoresExplorer';
 import './auto-open.css';
 import { LastOpening, LinkedOpeningReport, OpenGuide, OpeningHistory } from './AutoOpenResults';
+import { beforeMexicoSplit, brandsForPool, mexicoScope, visiblePools } from './auto-open-scope';
 
 type ApiErr = { response?: { data?: { message?: string | string[] } } };
 function errMsg(e: unknown) {
@@ -193,6 +194,7 @@ const NOTIFY_COLORS = [
 export default function IntegrationsPage() {
   const t = useT();
   const { lang } = useLang();
+  const l = (es: string, en: string, zh: string) => lang === 'es' ? es : lang === 'zh-CN' ? zh : en;
   const qc = useQueryClient();
 
   const [tab, setTab] = useState<'auto-open' | 'notify'>('auto-open');
@@ -203,9 +205,9 @@ export default function IntegrationsPage() {
   const [saving, setSaving]             = useState(false);
   const [err, setErr]                   = useState('');
   const [saveNotice, setSaveNotice]     = useState('');
-  const [runningId, setRunningId]       = useState<string | null>(null);
-  const [runKey, setRunKey] = useState(0);
-  const [selectedPoolId, setSelectedPoolId] = useState<string | null>(null);
+  const [countryFilter, setCountryFilter] = useState<Country | ''>('');
+  const [starting, setStarting] = useState<string[]>([]);
+  const [histories, setHistories] = useState<Record<string, number>>({});
   const [deletingId, setDeletingId]     = useState<string | null>(null);
   const autoOpenTabRef = useRef<HTMLButtonElement>(null);
   const notifyTabRef = useRef<HTMLButtonElement>(null);
@@ -236,19 +238,30 @@ export default function IntegrationsPage() {
     enabled: modalOpen || tab === 'notify',
   });
 
-  const { data: brandsResult } = useQuery<{ data: Brand[] }>({
-    queryKey: ['brands', 'by-country', form.country],
-    queryFn: () => brandsApi.list({ country: form.country, limit: 500 }).then(r => r.data as { data: Brand[] }),
+  const managed = Boolean(editingPool?.managedKey);
+  const { data: allBrands = [], isLoading: loadingBrands, isError: brandsError } = useQuery({
+    queryKey: ['auto-open-brands', form.country, managed],
+    queryFn: async ({ signal }) => {
+      const brands: Brand[] = [];
+      for (let page = 1; !signal.aborted; page++) {
+        const { data } = await brandsApi.list({ country: form.country, page, limit: 500, ...(managed ? { kaType: 'KA' } : {}) });
+        brands.push(...data.data);
+        if (!data.data.length || brands.length >= (data.total ?? 0)) break;
+      }
+      return brands;
+    },
     enabled: modalOpen,
   });
-  const allBrands = brandsResult?.data ?? [];
-
-  const filteredBrands = editingPool?.managedKey
-    ? allBrands.filter(brand => brand.kaType === 'KA')
-    : allBrands;
+  const splitAt = pools.find(pool => pool.managedKey === 'ka-MX-oxxo')?.createdAt;
+  const editingScope = mexicoScope(editingPool?.managedKey, !!splitAt);
+  const filteredBrands = brandsForPool(allBrands, editingPool, !!splitAt);
+  const shownPools = useMemo(() => visiblePools(pools, countryFilter), [pools, countryFilter]);
+  const scopeText = (scope: ReturnType<typeof mexicoScope>) => scope === 'oxxo'
+    ? l('Solo OXXO México', 'OXXO Mexico only', '仅墨西哥 OXXO')
+    : l('Marcas KA de México excepto OXXO', 'Mexico KA brands except OXXO', '墨西哥 KA 品牌（不含 OXXO）');
 
   const number = useMemo(() => new Intl.NumberFormat(intlLocaleForLang(lang)), [lang]);
-  const poolOverview = useMemo(() => pools.reduce((summary, pool) => {
+  const poolOverview = useMemo(() => shownPools.reduce((summary, pool) => {
     summary.brands += pool.brands.length;
     summary.totalStores += pool.storeSummary?.totalStores ?? 0;
     summary.includedStores += pool.storeSummary?.includedStores ?? 0;
@@ -263,7 +276,7 @@ export default function IntegrationsPage() {
     emergencyProtectedStores: 0,
     crProtectedStores: 0,
     configurationBlockedStores: 0,
-  }), [pools]);
+  }), [shownPools]);
 
   const tzLabel = useCallback((tz: string) => TIMEZONES.find(t => t.value === tz)?.label ?? tz, []);
 
@@ -328,6 +341,7 @@ export default function IntegrationsPage() {
         await qc.invalidateQueries({ queryKey: ['auto-open-pool-stores', editingPool.id] });
       } else {
         await integrationsApi.createPool(payload);
+        if (countryFilter) setCountryFilter(form.country);
       }
       await qc.invalidateQueries({ queryKey: ['auto-open-pools'] });
       setSaveNotice(editingPool?.managedKey && (includedBrands > 0 || excludedBrands > 0)
@@ -355,17 +369,19 @@ export default function IntegrationsPage() {
   };
 
   const runNow = async (pool: AutoOpenPool) => {
-    setRunningId(pool.id);
+    setErr('');
+    setStarting(ids => [...ids, pool.id]);
     try {
       await integrationsApi.runPool(pool.id);
-      setSelectedPoolId(pool.id);
-      setRunKey(value => value + 1);
-      qc.invalidateQueries({ queryKey: ['auto-open-pools'] });
-      qc.invalidateQueries({ queryKey: ['auto-open-executions', pool.id] });
+      setHistories(prev => ({ ...prev, [pool.id]: (prev[pool.id] || 0) + 1 }));
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['auto-open-pools'] }),
+        qc.invalidateQueries({ queryKey: ['auto-open-executions', pool.id] }),
+      ]);
     } catch (error) {
-      setErr(errMsg(error));
+      setErr(pool.name + ' · ' + errMsg(error));
     } finally {
-      setRunningId(null);
+      setStarting(ids => ids.filter(id => id !== pool.id));
     }
   };
 
@@ -375,7 +391,7 @@ export default function IntegrationsPage() {
     setDeletingId(id);
     await integrationsApi.deletePool(id).catch(() => null);
     qc.invalidateQueries({ queryKey: ['auto-open-pools'] });
-    if (selectedPoolId === id) setSelectedPoolId(null);
+    setHistories(prev => ({ ...prev, [id]: 0 }));
     setDeletingId(null);
   };
 
@@ -491,11 +507,29 @@ export default function IntegrationsPage() {
               : t('pages.integrations.poolStores.checkingCapabilities')}
         </div>
 
-        <LinkedOpeningReport />
+        <LinkedOpeningReport pools={pools} splitAt={splitAt} />
         <OpenGuide hasCR />
         {!isLoading && pools.length > 0 && (
+          <div className="auto-open-scope-bar">
+            <div role="group" aria-label={t('pages.integrations.poolStores.country')}>
+              {(['', ...COUNTRIES] as const).map(country => {
+                const count = country ? pools.filter(pool => pool.country === country).length : pools.length;
+                if (!count && countryFilter !== country) return null;
+                return <button key={country} type="button" className="btn btn-ghost btn-sm"
+                  aria-pressed={country === countryFilter} onClick={() => setCountryFilter(country)}>
+                  {country || t('pages.brandsList.allCountries')} · {number.format(count)}
+                </button>;
+              })}
+            </div>
+            {splitAt && (!countryFilter || countryFilter === 'MX') && <span>{l(
+              'OXXO México tiene su propio horario y se ejecuta por separado. Las ejecuciones anteriores a la separación se consultan en el grupo de las demás marcas de México.',
+              'OXXO Mexico has its own schedule and runs independently. Earlier runs remain in the group for the other Mexican brands.',
+              '墨西哥 OXXO 可单独排期和执行。拆分前的记录保留在其他墨西哥品牌所在的分组。')}</span>}
+          </div>
+        )}
+        {!isLoading && pools.length > 0 && (
           <div className="auto-open-overview" aria-label={t('pages.integrations.poolStores.overviewLabel')}>
-            <div><span>{t('pages.integrations.poolStores.pools')}</span><strong>{number.format(pools.length)}</strong></div>
+            <div><span>{t('pages.integrations.poolStores.pools')}</span><strong>{number.format(shownPools.length)}</strong></div>
             <div><span>{t('pages.integrations.poolStores.brands')}</span><strong>{number.format(poolOverview.brands)}</strong></div>
             <div><span>{t('pages.integrations.poolStores.totalStores')}</span><strong>{number.format(poolOverview.totalStores)}</strong></div>
             <div><span>{t('pages.integrations.poolStores.includedPlural')}</span><strong>{number.format(poolOverview.includedStores)}</strong></div>
@@ -506,7 +540,7 @@ export default function IntegrationsPage() {
         )}
 
         <div className="auto-open-pools">
-          {pools.map(pool => {
+          {shownPools.map(pool => {
             const storeSummary = pool.storeSummary ?? {
               totalStores: 0,
               includedStores: 0,
@@ -514,7 +548,11 @@ export default function IntegrationsPage() {
               crProtectedStores: 0,
               configurationBlockedStores: 0,
             };
-            const toggleResults = () => setSelectedPoolId(selectedPoolId === pool.id ? null : pool.id);
+            const scope = mexicoScope(pool.managedKey, !!splitAt);
+            const historyOpen = !!histories[pool.id];
+            const toggleResults = () => setHistories(prev => ({ ...prev, [pool.id]: prev[pool.id] ? 0 : 1 }));
+            const busy = starting.includes(pool.id) || pool.lastExecution?.status === 'running' || pool.lastExecution?.status === 'pending';
+            const empty = !!scope && !pool.brands.length;
             const historyRegionId = `auto-open-history-${pool.id}`;
             return (
             <article key={pool.id} className="card auto-open-pool-card">
@@ -540,27 +578,31 @@ export default function IntegrationsPage() {
                   <p className="auto-open-pool-schedule">
                     {t('pages.integrations.poolStores.schedule')}: {pool.executionHours.length ? formatPoolHours(pool) : '—'}
                   </p>
+                  {scope && <p className="auto-open-pool-schedule">
+                    {scopeText(scope)}
+                    {empty && <strong> · {l('Agrega una marca antes de ejecutar.', 'Add a brand before running.', '请先添加品牌。')}</strong>}
+                  </p>}
                 </div>
                 <div className="auto-open-pool-actions">
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm auto-open-history-action"
-                    aria-expanded={selectedPoolId === pool.id}
+                    aria-expanded={historyOpen}
                     aria-controls={historyRegionId}
                     aria-label={t('pages.integrations.poolStores.historyLabel', { pool: pool.name })}
                     onClick={toggleResults}
                   >
-                    {selectedPoolId === pool.id ? t('pages.integrations.hideHistory') : t('pages.integrations.viewHistory')}
+                    {historyOpen ? t('pages.integrations.hideHistory') : t('pages.integrations.viewHistory')}
                   </button>
                   <button
                     type="button"
                     className="btn btn-primary btn-sm auto-open-run-action"
-                    disabled={runningId === pool.id || (!pool.dryRun && !liveModeAvailable)}
+                    disabled={busy || empty || (!pool.dryRun && !liveModeAvailable)}
                     title={!pool.dryRun && !liveModeAvailable ? t('pages.integrations.poolStores.liveRunDisabled') : undefined}
                     aria-label={t('pages.integrations.poolStores.runLabel', { pool: pool.name })}
                     onClick={() => runNow(pool)}
                   >
-                    {runningId === pool.id ? t('pages.integrations.running') : t('pages.integrations.runNow')}
+                    {busy ? t('pages.integrations.running') : t('pages.integrations.runNow')}
                   </button>
                   <button
                     type="button"
@@ -597,9 +639,10 @@ export default function IntegrationsPage() {
                 pool={pool}
               />
 
-              <LastOpening run={pool.lastExecution} toggle={toggleResults} expanded={selectedPoolId === pool.id} />
+              <LastOpening run={pool.lastExecution} toggle={toggleResults} expanded={historyOpen}
+                beforeSplit={!!pool.lastExecution && beforeMexicoSplit(pool, pool.lastExecution.createdAt, splitAt)} />
               <div id={historyRegionId}>
-                {selectedPoolId === pool.id && <OpeningHistory key={runKey} pool={pool} />}
+                {historyOpen && <OpeningHistory key={histories[pool.id]} pool={pool} splitAt={splitAt} />}
               </div>
             </article>
           );})}
@@ -742,6 +785,10 @@ export default function IntegrationsPage() {
         >
           {err && <div className="error-banner" style={{ marginBottom: 12 }}>{err}</div>}
 
+          {editingScope && <p className="auto-open-pool-local-note">
+            <strong>{scopeText(editingScope)}</strong>
+            {l('Los cambios solo afectan a este grupo.', 'Changes apply to this group only.', '更改仅影响此分组。')}
+          </p>}
           <div className="form-group">
             <label className="form-label">{t('pages.integrations.poolName')}</label>
             <input className="form-input" value={form.name}
@@ -827,16 +874,22 @@ export default function IntegrationsPage() {
             <label className="form-label">
               {t('pages.integrations.poolStores.brands')}
               <span style={{ fontWeight: 400, color: 'var(--text-muted)', fontSize: '0.78rem', marginLeft: 4 }}>
-                ({filteredBrands.length} {t('pages.integrations.availableInCountry')})
+                ({filteredBrands.length} {editingScope ? l('disponibles para este grupo', 'available for this group', '个可选品牌') : t('pages.integrations.availableInCountry')})
               </span>
             </label>
-            <BrandSearch
+            {loadingBrands ? <p role="status">{l('Cargando marcas…', 'Loading brands…', '正在加载品牌…')}</p>
+              : brandsError ? <p role="alert">{l('No se pudo cargar la lista de marcas.', 'Could not load brands.', '无法加载品牌列表。')}</p>
+              : <BrandSearch
               brands={filteredBrands}
               selected={form.brandIds}
               onChange={ids => setForm(f => ({ ...f, brandIds: ids }))}
-            />
+            />}
             {editingPool?.managedKey && (
-              <p className="form-hint">{t('pages.integrations.poolStores.managedBrandsHelp')}</p>
+              <p className="form-hint">{editingScope === 'oxxo'
+                ? l('Si quitas OXXO, quedará fuera de ambos grupos KA hasta que vuelvas a incluirla aquí.',
+                  'Removing OXXO excludes it from both KA groups until you add it back here.',
+                  '移除 OXXO 后，两个 KA 分组都会排除它，直到在此重新添加。')
+                : t('pages.integrations.poolStores.managedBrandsHelp')}</p>
             )}
           </div>
         </Modal>

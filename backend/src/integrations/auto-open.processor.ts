@@ -109,11 +109,15 @@ export class AutoOpenProcessor extends WorkerHost {
   }
 
   async process(job: Job<AutoOpenJobData>): Promise<void> {
+    return this.processQueued(job, this.queue);
+  }
+
+  async processQueued(job: Job<AutoOpenJobData>, queue: Queue): Promise<void> {
     if (job.name === 'run-brand' && job.data.brandRunId) {
       await this.processBrand(job.data.executionId, job.data.brandRunId);
       return;
     }
-    await this.prepareExecution(job.data.executionId);
+    await this.prepareExecution(job.data.executionId, queue);
   }
 
   private async enqueueVerification(executionId: string) {
@@ -292,7 +296,7 @@ export class AutoOpenProcessor extends WorkerHost {
     );
   }
 
-  private async prepareExecution(executionId: string): Promise<void> {
+  private async prepareExecution(executionId: string, queue: Queue): Promise<void> {
     const claimed = await this.prisma.autoOpenExecution.updateMany({
       where: { id: executionId, status: AutoOpenStatus.pending },
       data: {
@@ -307,7 +311,7 @@ export class AutoOpenProcessor extends WorkerHost {
         where: { id: executionId },
         select: { status: true },
       });
-      if (existing?.status === AutoOpenStatus.running) await this.enqueuePendingBrandRuns(executionId);
+      if (existing?.status === AutoOpenStatus.running) await this.enqueuePendingBrandRuns(executionId, queue);
       return;
     }
 
@@ -354,7 +358,7 @@ export class AutoOpenProcessor extends WorkerHost {
           },
         }),
       ]);
-      if (brands.length) await this.enqueuePendingBrandRuns(executionId);
+      if (brands.length) await this.enqueuePendingBrandRuns(executionId, queue);
     } catch (error) {
       const message = (error as Error).message;
       await this.prisma.autoOpenExecution.updateMany({
@@ -372,7 +376,7 @@ export class AutoOpenProcessor extends WorkerHost {
     }
   }
 
-  private async enqueuePendingBrandRuns(executionId: string) {
+  private async enqueuePendingBrandRuns(executionId: string, queue: Queue) {
     const runs = await this.prisma.autoOpenBrandExecution.findMany({
       where: { executionId, status: AutoOpenStatus.pending },
       // Start large brands while all three workers can still overlap.
@@ -383,7 +387,7 @@ export class AutoOpenProcessor extends WorkerHost {
       await this.reconcileExecution(executionId);
       return;
     }
-    await this.queue.addBulk(runs.map(run => ({
+    await queue.addBulk(runs.map(run => ({
       name: 'run-brand',
       data: { executionId, brandRunId: run.id },
       opts: {
@@ -405,7 +409,7 @@ export class AutoOpenProcessor extends WorkerHost {
     try {
       const execution = await this.prisma.autoOpenExecution.findUnique({
         where: { id: executionId },
-        select: { id: true, status: true, dryRun: true, remoteWritesEnabled: true, scheduledSlot: true },
+        select: { id: true, status: true, dryRun: true, remoteWritesEnabled: true, scheduledSlot: true, totalBrands: true },
       });
       const brandRun = await this.prisma.autoOpenBrandExecution.findUnique({
         where: { id: brandRunId },
@@ -506,7 +510,8 @@ export class AutoOpenProcessor extends WorkerHost {
           if (this.limits.coolingDown(authKey, !!execution.scheduledSlot)) {
             return { outcome: 'failed', reason: 'auth_cooldown', code: '10101' };
           }
-          return this.limits.shop(app.appId, async (): Promise<OpeningEvidence> => {
+          let verificationToken: string | undefined;
+          const opening = await this.limits.shop(app.appId, async (): Promise<OpeningEvidence> => {
             await yieldToOrders();
             let token: string;
             try {
@@ -520,7 +525,7 @@ export class AutoOpenProcessor extends WorkerHost {
             let startedWrite = false;
             let uncertain = false;
             try {
-              const skipped = await this.limits.write(async (): Promise<OpeningEvidence | undefined> => {
+              const skipped = await this.limits.write(app.appId, async (): Promise<OpeningEvidence | undefined> => {
                 if (await retryRead(() => this.selection.hasLiveEmergency(brand.id, shop.id))) {
                   return { outcome: 'emergency', reason: 'emergency' };
                 }
@@ -550,22 +555,25 @@ export class AutoOpenProcessor extends WorkerHost {
               uncertain = true;
             }
 
-            // The transaction and write permit have been released. Reuse this
-            // shop's token once, in memory, while other stores continue opening.
-            await sleep(500);
-            const detail = await verifyOpening(shop, token);
-            if (detail.outcome === 'opened') return detail;
-            // State may not have propagated yet. A second, read-only check runs
-            // after all brands finish, including when the POST lacked a reply.
+            verificationToken = token;
             return { outcome: 'pending', reason: uncertain ? 'no_ack' : 'pending' };
           });
+
+          // No permit is held during propagation. Reuse this shop's token only
+          // for a read, even if the POST did not return a clear acknowledgement.
+          const token = verificationToken;
+          if (!token) return opening;
+          await sleep(500);
+          const detail = await this.limits.readback(app.appId, () => verifyOpening(shop, token));
+          return detail.outcome === 'opened' ? detail : opening;
         };
         const opened = await Promise.allSettled(batch.map(openShop));
         for (const [offset, result] of opened.entries()) {
           if (result.status === 'rejected') throw result.reason;
           record(batch[offset], result.value);
         }
-        await this.checkpointBrand(executionId, brandRunId, brand.brandName, metrics, results, claimedShops);
+        await this.checkpointBrand(executionId, brandRunId, brand.brandName, metrics, results, claimedShops,
+          execution.totalBrands === 1 ? { totalShops, dryRun: execution.dryRun } : undefined);
         if (!execution.dryRun && app && index + BATCH_SIZE < remaining.length) await sleep(COOLDOWN_BATCH_MS);
       }
 
@@ -600,6 +608,7 @@ export class AutoOpenProcessor extends WorkerHost {
     },
     results: Prisma.AutoOpenShopResultCreateManyInput[],
     claimedShops: Set<string>,
+    single?: { totalShops: number; dryRun: boolean },
   ) {
     const fresh = results.filter(row => !claimedShops.has(row.shopId));
     const updates = results.filter(row => claimedShops.has(row.shopId)).map(row =>
@@ -607,6 +616,17 @@ export class AutoOpenProcessor extends WorkerHost {
         where: { brandRunId_shopId: { brandRunId, shopId: row.shopId }, outcome: 'pending' },
         data: { outcome: row.outcome, reason: row.reason, code: row.code ?? null, recordedAt: row.recordedAt },
       }));
+    // A one-brand pool can publish exact counters on the same checkpoint.
+    // Otherwise a large group appears to be at zero until its only brand finishes.
+    const { shopsOpened, shopsWouldOpen, shopsFailed, shopsPendingVerification,
+      shopsSkippedEmergency, shopsSkippedCrClosure, shopsUnverified } = metrics;
+    const resolved = (single?.dryRun ? shopsWouldOpen : shopsOpened) + shopsFailed + shopsUnverified
+      + shopsSkippedEmergency + shopsSkippedCrClosure + shopsPendingVerification / 2;
+    const progress = single ? {
+      shopsOpened, shopsWouldOpen, shopsFailed, shopsPendingVerification,
+      shopsSkippedEmergency, shopsSkippedCrClosure, shopsUnverified, totalShops: single.totalShops,
+      progressPercent: Math.min(99, Math.floor(100 * resolved / Math.max(1, single.totalShops))),
+    } : {};
     await this.prisma.$transaction([
       ...(fresh.length ? [this.prisma.autoOpenShopResult.createMany({ data: fresh, skipDuplicates: true })] : []),
       ...updates,
@@ -616,7 +636,7 @@ export class AutoOpenProcessor extends WorkerHost {
       }),
       this.prisma.autoOpenExecution.updateMany({
         where: { id: executionId, status: AutoOpenStatus.running },
-        data: { currentBrand: brandName, heartbeatAt: new Date() },
+        data: { ...progress, currentBrand: brandName, heartbeatAt: new Date() },
       }),
     ]);
   }

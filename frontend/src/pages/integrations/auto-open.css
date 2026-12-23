@@ -71,6 +71,29 @@
   color: var(--red-text);
 }
 
+.auto-open-scope-bar, .auto-open-scope-bar > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.auto-open-scope-bar {
+  gap: 8px 16px;
+  margin-bottom: 12px;
+  font-size: .78rem;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.auto-open-scope-bar span { flex: 1 1 320px; }
+
+.auto-open-scope-bar button[aria-pressed="true"] {
+  color: var(--orange-dark);
+  border-color: var(--orange);
+  background: var(--orange-muted);
+}
+
 .auto-open-overview {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));

@@ -4,6 +4,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { AutoOpenStatus } from '@prisma/client';
 import { Job, Queue } from 'bullmq';
 import { PrismaService } from '../prisma/prisma.service';
+import { autoOpenQueue, OXXO_QUEUE } from './auto-open-scope';
 import { AutoOpenProcessor } from './auto-open.processor';
 
 const STALE_AFTER_MS = 10 * 60_000;
@@ -18,6 +19,7 @@ export class AutoOpenRecoveryService implements OnModuleInit {
     private readonly prisma: PrismaService,
     private readonly processor: AutoOpenProcessor,
     @InjectQueue('auto-open') private readonly queue: Queue,
+    @InjectQueue(OXXO_QUEUE) private readonly oxxoQueue?: Queue,
   ) {}
 
   async onModuleInit() {
@@ -35,16 +37,17 @@ export class AutoOpenRecoveryService implements OnModuleInit {
     try {
       const executions = await this.prisma.autoOpenExecution.findMany({
         where: { status: { in: [AutoOpenStatus.pending, AutoOpenStatus.running] } },
-        include: { brandRuns: { orderBy: { createdAt: 'asc' } } },
+        include: { pool: { select: { managedKey: true } }, brandRuns: { orderBy: { createdAt: 'asc' } } },
         orderBy: { createdAt: 'asc' },
       });
       const cutoff = new Date(Date.now() - STALE_AFTER_MS);
 
       for (const execution of executions) {
         try {
+          const queue = autoOpenQueue(execution.pool?.managedKey, this.queue, this.oxxoQueue);
           if (execution.status === AutoOpenStatus.pending) {
             await this.ensureJob(
-              'prepare-pool',
+              queue, 'prepare-pool',
               { executionId: execution.id },
               `auto-open-prepare-${execution.id}`,
             );
@@ -52,7 +55,7 @@ export class AutoOpenRecoveryService implements OnModuleInit {
           }
 
           if (!execution.brandRuns.length) {
-            const rootJob = await this.queue.getJob(`auto-open-prepare-${execution.id}`);
+            const rootJob = await queue.getJob(`auto-open-prepare-${execution.id}`);
             const rootState = rootJob ? await rootJob.getState() : 'missing';
             const stale = !ACTIVE_QUEUE_STATES.has(rootState) && (reason === 'startup'
               || (execution.heartbeatAt ?? execution.startedAt ?? execution.createdAt) < cutoff);
@@ -82,7 +85,7 @@ export class AutoOpenRecoveryService implements OnModuleInit {
           for (const run of execution.brandRuns) {
             if (run.status === AutoOpenStatus.running) {
               const jobId = `auto-open-brand-${run.id}`;
-              const existing = await this.queue.getJob(jobId);
+              const existing = await queue.getJob(jobId);
               const state = existing ? await existing.getState() : 'missing';
               const stale = !ACTIVE_QUEUE_STATES.has(state) && (reason === 'startup' || run.updatedAt < cutoff);
               if (stale) {
@@ -104,7 +107,7 @@ export class AutoOpenRecoveryService implements OnModuleInit {
           });
           for (const run of pendingRuns) {
             await this.ensureJob(
-              'run-brand',
+              queue, 'run-brand',
               { executionId: execution.id, brandRunId: run.id },
               `auto-open-brand-${run.id}`,
             );
@@ -121,14 +124,14 @@ export class AutoOpenRecoveryService implements OnModuleInit {
     }
   }
 
-  private async ensureJob(name: string, data: Record<string, string>, jobId: string) {
-    const existing = await this.queue.getJob(jobId);
+  private async ensureJob(queue: Queue, name: string, data: Record<string, string>, jobId: string) {
+    const existing = await queue.getJob(jobId);
     if (existing) {
       const state = await existing.getState();
       if (ACTIVE_QUEUE_STATES.has(state)) return;
       await this.removeTerminalJob(existing);
     }
-    await this.queue.add(name, data, {
+    await queue.add(name, data, {
       jobId,
       attempts: 1,
       removeOnComplete: 500,

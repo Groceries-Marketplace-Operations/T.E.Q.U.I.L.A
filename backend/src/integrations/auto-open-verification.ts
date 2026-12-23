@@ -23,6 +23,7 @@ export function openingSecret(ciphertext: string, key: string | undefined) {
 
 // Only persist safe codes. Transport errors and provider messages can include token URLs.
 function providerCode(errno: unknown, http: number) {
+  if (http === 429 || http >= 500) return 'HTTP ' + http;
   return /^-?\d{1,12}$/.test(String(errno)) && Number(errno) !== 0
     ? String(errno) : 'HTTP ' + http;
 }
@@ -31,6 +32,7 @@ export class OpeningRejected extends Error {}
 
 export function openingFailure(error: unknown, stage: 'auth' | 'guard' | 'write'): OpeningEvidence {
   const code = error instanceof OpeningRejected ? error.message
+    : error instanceof Error && /\bHTTP 429\b/i.test(error.message) ? 'HTTP 429'
     : error instanceof Error ? /errno=(-?\d{1,12})\b/.exec(error.message)?.[1] : undefined;
   if (stage === 'auth') return { outcome: 'failed', reason: 'auth', code };
   if (stage === 'guard') {
@@ -52,7 +54,9 @@ export async function requestOpening(authToken: string): Promise<void> {
     body: JSON.stringify({ auth_token: authToken, biz_status: 1, auto_switch: 3 }),
     signal: AbortSignal.timeout(8000),
   });
-  const body = parseJsonKeepingIds(await response.text());
+  const text = await response.text();
+  if (response.status === 429) throw new OpeningRejected('HTTP 429');
+  const body = parseJsonKeepingIds(text);
   if (!response.ok || (body?.errno != null && body.errno !== 0)) {
     throw new OpeningRejected(providerCode(body?.errno, response.status));
   }
@@ -65,7 +69,9 @@ export async function verifyOpening(shop: OpeningShop, token: string): Promise<O
     const response = await fetchWithEndpointContext('GET /v1/shop/shop/detail',
       DIDI_BASE + '/v1/shop/shop/detail?auth_token=' + encodeURIComponent(token),
       { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(8000) });
-    const body = parseJsonKeepingIds(await response.text());
+    const text = await response.text();
+    if (response.status === 429) return { outcome: 'unverified', reason: 'detail', code: 'HTTP 429' };
+    const body = parseJsonKeepingIds(text);
     if (!response.ok || body?.errno !== 0) {
       return { outcome: 'unverified', reason: 'detail', code: providerCode(body?.errno, response.status) };
     }

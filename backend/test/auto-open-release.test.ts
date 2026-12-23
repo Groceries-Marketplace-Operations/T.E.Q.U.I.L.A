@@ -54,6 +54,7 @@ function fixture(
   const results: Array<{ brandRunId: string; shopId: string; outcome: string; reason: string; code?: string }> = [];
   const brandRuns: FakeBrandRun[] = [];
   const matchesStatus = (where: any, actual: AutoOpenStatus) => !where?.status || where.status === actual;
+  const shops = [{ id: 'shop-uuid-1', shopId: '5700000000000000001', appShopId: 'shop-external-1' }];
   const prisma = {
     shop: { findMany: async () => [] },
     autoOpenShopResult: {
@@ -144,7 +145,7 @@ function fixture(
       findFirst: async () => ({
         id: 'brand-1', brandName: 'Test Brand',
         application: { appId: 'app-1', appSecret: encrypt('secret', encryptionKey), deletedAt: null },
-        shops: [{ id: 'shop-uuid-1', shopId: '5700000000000000001', appShopId: 'shop-external-1' }],
+        shops,
       }),
     },
     storeEmergency: {
@@ -186,7 +187,7 @@ function fixture(
       verificationQueue as never,
     );
   return {
-    processor, config, checks, verifier: new AutoOpenVerificationProcessor(prisma as never, config as never, processor),
+    processor, config, shops, checks, verifier: new AutoOpenVerificationProcessor(prisma as never, config as never, processor),
     execution, brandRuns, queued, notifications, results,
   };
 }
@@ -610,4 +611,39 @@ test('Auto Open does not contact the provider without a decryption key', async t
   assert.equal(calls.length, 0);
   assert.equal(value.results[0].reason, 'auth');
   assert.equal(value.execution.shopsFailed, 1);
+});
+
+test('12 stores send before the first propagation timer, then each reads only its own token once', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 });
+  const value = fixture(false, true);
+  const stores = Array.from({ length: 12 }, (_, n) => ({
+    id: 'uuid-' + n, shopId: '57000000000000000' + String(n).padStart(2, '0'), appShopId: 'external-' + n,
+  }));
+  value.shops.splice(0, value.shops.length, ...stores);
+  const posts: string[] = [], reads: string[] = [];
+  t.mock.method(global, 'fetch', async (input: string | URL, init: RequestInit) => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/authtoken/refresh')) return Response.json({ errno: 0, data: { refresh_token: 'r' } });
+    if (url.pathname.endsWith('/authtoken/get')) {
+      return Response.json({ errno: 0, data: { auth_token: url.searchParams.get('app_shop_id') } });
+    }
+    if (url.pathname.endsWith('/shop/setStatus')) {
+      posts.push(JSON.parse(String(init.body)).auth_token);
+      return Response.json({ errno: 0 });
+    }
+    const id = url.searchParams.get('auth_token')!;
+    reads.push(id);
+    const store = stores.find(item => item.appShopId === id)!;
+    return Response.json({ errno: 0, data: { shop_id: store.shopId, app_shop_id: id, biz_status: 1 } });
+  });
+  const running = prepareAndRunBrand(value);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(posts.sort(), stores.map(s => s.appShopId).sort());
+  t.mock.timers.tick(499);
+  assert.equal(reads.length, 0);
+  t.mock.timers.tick(1);
+  await running;
+  assert.deepEqual(reads.sort(), posts);
+  assert.equal(value.execution.shopsOpened, 12);
+  assert.equal(value.checks.length, 0);
 });

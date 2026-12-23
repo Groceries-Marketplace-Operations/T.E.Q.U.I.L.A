@@ -2,6 +2,32 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { AutoOpenStatus } from '@prisma/client';
 import { AutoOpenRecoveryService } from '../src/integrations/auto-open-recovery.service';
+import { OXXO_MX_POOL } from '../src/integrations/auto-open-scope';
+
+test('recovery keeps prepare and brand jobs in the original OXXO or general queue', async () => {
+  const dispatched: string[] = [];
+  const queue = (name: string) => ({
+    getJob: async () => null,
+    add: async (job: string, data: { executionId: string }) => {
+      dispatched.push([name, job, data.executionId].join('/'));
+    },
+  });
+  const executions = ['ka-MX', OXXO_MX_POOL].map(key => ({
+    id: key, pool: { managedKey: key }, status: AutoOpenStatus.pending as AutoOpenStatus,
+    heartbeatAt: new Date(), brandRuns: [{ id: key + '-run', status: AutoOpenStatus.pending }],
+  }));
+  const service = new AutoOpenRecoveryService({
+    autoOpenExecution: { findMany: async () => executions },
+    autoOpenBrandExecution: { findMany: async ({ where }: any) => [{ id: where.executionId + '-run' }] },
+  } as never, { reconcileExecution: async () => {} } as never, queue('main') as never, queue('oxxo') as never);
+  await service.onModuleInit();
+  for (const e of executions) e.status = AutoOpenStatus.running;
+  await service.recoverStaleExecutions();
+  assert.deepEqual(dispatched, [
+    'main/prepare-pool/ka-MX', 'oxxo/prepare-pool/ka-MX-oxxo',
+    'main/run-brand/ka-MX', 'oxxo/run-brand/ka-MX-oxxo',
+  ]);
+});
 
 test('startup recovery closes a legacy running execution without brand checkpoints', async () => {
   const execution = {
