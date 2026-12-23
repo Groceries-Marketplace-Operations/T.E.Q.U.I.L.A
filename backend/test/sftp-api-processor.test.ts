@@ -4,6 +4,7 @@ import { strict as assert } from 'node:assert';
 import { test, mock } from 'node:test';
 import SftpClient = require('ssh2-sftp-client');
 import { SftpApiProcessor } from '../src/sftp-api/sftp-api.processor';
+import { workloadMiddleware } from '../src/prisma/prisma.service';
 import { decrypt, encrypt } from '../src/common/crypto.util';
 import fs = require('node:fs/promises');
 import sftpUtil = require('../src/sftp-api/sftp-api.util');
@@ -74,6 +75,134 @@ function harness(mode: 'full' | 'delta', options: { fail?: boolean; reject?: boo
   const processor = new SftpApiProcessor(prisma, { getOrThrow: () => key } as any, { acquire: async (app: string, shop: string, check: () => Promise<void>) => { await check(); limits.push(app + ':' + shop); return async () => { limits.push('cooldown'); }; } } as any);
   return { processor, prisma, run, rule, uploads, posts, application, sftpApplication, connections, requests, paths, files, records, limits };
 }
+
+function interruptedFiles() {
+  const h = harness('delta', { files: [
+    { name: '0043.csv' }, { name: '0044.csv' }, { name: '0045.csv' },
+  ] });
+  const source = { id: 'prior', snapshot: { ...h.rule }, createdAt: new Date(Date.now() - 60_000) };
+  const writes: any[] = [];
+  for (const file of h.files.slice(0, 2)) {
+    h.records.push({ id: file.name, ruleId: 'rule', runId: source.id, fileName: file.name,
+      status: 'needs_review', modifiedAt: new Date(file.modified), fileHash: createHash('sha256').update(file.buffer).digest('hex') });
+  }
+  Object.assign(h.rule, { recoveryOf: source.id });
+  Object.assign(h.run, { trigger: 'recovery' });
+  h.prisma.sftpApiRun.findMany = async ({ where }: any) => {
+    assert.equal(where.mode, 'delta');
+    assert.deepEqual(where.id.in, [source.id]);
+    assert.ok(where.createdAt.gt > new Date(Date.now() - 72 * 3600_000));
+    return [source];
+  };
+  h.prisma.sftpApiUpload.findMany = async ({ where }: any) => {
+    assert.equal(where.run.ruleId, 'rule');
+    assert.equal(where.endpoint.not, '/v1/auth/authtoken/get');
+    return writes;
+  };
+  h.prisma.sftpApiProcessedFile.updateMany = async ({ where, data }: any) => {
+    const row = h.records.find(r => r.id === where.id && r.runId === where.runId && r.fileHash === where.fileHash
+      && r.status === where.status && r.modifiedAt.getTime() === where.modifiedAt.getTime());
+    if (!row) return { count: 0 };
+    Object.assign(row, data);
+    return { count: 1 };
+  };
+  return { ...h, source, writes, process: () => h.processor.process({ data: { runId: 'run' } } as any) };
+}
+
+test('recovery reads only unsent files of its source, protecting unknown and unrelated files', async () => {
+  const h = interruptedFiles();
+  h.writes.push({ runId: 'prior', fileName: '0044.csv', shopId: '0044', status: 'unknown', run: h.source });
+  try {
+    await h.process();
+    assert.deepEqual(h.paths.get, ['/upload/0043.csv']);
+    assert.deepEqual(h.uploads.map(u => u.shopId), ['0043']);
+    assert.equal(h.records[0].status, 'processed');
+    assert.match(h.records[0].error, /Recuperado.*prior/);
+    assert.equal(h.records[1].status, 'needs_review');
+    assert.equal(h.records[1].runId, 'prior');
+    h.run.status = 'pending';
+    await h.process();
+    assert.equal(h.posts.length, 1);
+  } finally { mock.restoreAll(); }
+});
+
+test('normal cycle also picks up eligible interrupted files without blocking fresh ones', async () => {
+  const h = interruptedFiles();
+  Object.assign(h.rule, { recoveryOf: undefined });
+  Object.assign(h.run, { trigger: 'scheduled' });
+  h.records[0].status = 'failed';
+  h.writes.push({ runId: 'prior', fileName: '0044.csv', shopId: '0044', status: 'succeeded', run: h.source });
+  try {
+    await h.process();
+    assert.deepEqual(h.uploads.map(u => u.shopId), ['0043', '0045']);
+    assert.equal(h.records[1].runId, 'prior');
+  } finally { mock.restoreAll(); }
+});
+
+for (const reason of ['changed', 'config', 'later', 'lost claim', 'expired after cooldown', 'different source'] as const) {
+  test('recovery will not replay a file when ' + reason, async () => {
+    const h = interruptedFiles();
+    h.records[1].status = 'processed';
+    if (reason === 'changed') h.files[0].buffer = Buffer.from('001234|Leche|||18||9||20');
+    if (reason === 'config') h.source.snapshot.applicationId = 'different';
+    if (reason === 'later') h.writes.push({ runId: 'newer', fileName: 'other.csv', shopId: '0043', run: { createdAt: new Date() } });
+    if (reason === 'lost claim') h.prisma.sftpApiProcessedFile.updateMany = async () => ({ count: 0 });
+    if (reason === 'different source') h.records[0].runId = 'other';
+    if (reason === 'expired after cooldown') {
+      const after = Date.now() + 31 * 60_000;
+      mock.method((h.processor as any).stockLimiter, 'acquire', async () => {
+        mock.method(Date, 'now', () => after);
+        return async () => { h.limits.push('cooldown'); };
+      });
+    }
+    try {
+      await h.process();
+      assert.equal(h.posts.length, 0);
+      assert.equal(h.uploads.length, 0);
+      if (reason === 'expired after cooldown') assert.deepEqual(h.limits, ['cooldown']);
+      if (reason === 'later') assert.equal(h.records[0].status, 'superseded');
+    } finally { mock.restoreAll(); }
+  });
+}
+
+test('a dropped download records an unsent read and other stores still run', async () => {
+  const h = harness('delta', { files: [{ name: '0043.csv' }, { name: '0044.csv' }] });
+  const read = SftpClient.prototype.get;
+  mock.method(SftpClient.prototype, 'get', async function (this: SftpClient, file: string, dest: any) {
+    if (file.endsWith('0043.csv')) throw new Error('get: Keepalive timeout');
+    return read.call(this, file, dest);
+  });
+  try {
+    await h.processor.process({ data: { runId: 'run' } } as any);
+    assert.equal(h.run.status, 'partial_failure');
+    assert.equal(h.records[0].status, 'read_pending');
+    assert.deepEqual(h.uploads.map(u => u.shopId), ['0044']);
+  } finally { mock.restoreAll(); }
+});
+
+test('a failed download is read again only with matching mtime and no later update', async () => {
+  const h = interruptedFiles();
+  for (const row of h.records) Object.assign(row, { status: 'read_pending', fileHash: null });
+  h.files[1].modified += 1000;
+  try {
+    await h.process();
+    assert.deepEqual(h.paths.get, ['/upload/0043.csv']);
+    assert.equal(h.records[0].status, 'processed');
+    assert.equal(h.records[0].fileHash.length, 64);
+    assert.equal(h.records[1].status, 'read_pending');
+  } finally { mock.restoreAll(); }
+});
+
+test('a partial run cannot replay a partially sent file, including after a rename error', async () => {
+  const h = interruptedFiles();
+  for (const row of h.records) row.status = 'partial_failure';
+  h.writes.push({ runId: 'prior', fileName: '0044.csv', shopId: '0044', status: 'accepted', run: h.source });
+  try {
+    await h.process();
+    assert.deepEqual(h.paths.get, ['/upload/0043.csv']);
+    assert.equal(h.records[1].runId, 'prior');
+  } finally { mock.restoreAll(); }
+});
 
 test('a shop code used by two brands of the same SFTP cannot be uploaded', async () => {
   const h = harness('full', { files: [
@@ -354,13 +483,15 @@ test('full sends signed menu+stock and stores exact encrypted body and redacted 
 test('P2024 between batches resumes only the pending stock batch without repeating the first', async () => {
   const h = harness('delta', { content: Array.from({ length: 2001 }, (_, i) => `${i}||||||${i}`).join('\n') });
   let failures = 0;
-  mock.method(h.prisma.sftpApiRun, 'count', async () => {
+  const execute = workloadMiddleware('sftp');
+  mock.method(h.prisma.sftpApiRun, 'count', () => execute({ model: 'SftpApiRun', action: 'count',
+    args: {}, dataPath: [], runInTransaction: false }, async () => {
     if (h.posts.length === 1 && failures === 0) {
       failures++;
       throw Object.assign(new Error('busy'), { code: 'P2024' });
     }
     return Number(h.run.status === 'running');
-  });
+  }));
   try {
     await h.processor.process({ data: { runId: 'run' } } as any);
     assert.equal(failures, 1);

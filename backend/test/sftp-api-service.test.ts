@@ -5,6 +5,7 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { resolveSftpApiApplications } from '../src/sftp-api/sftp-api.credentials';
 import { SftpApiService, RULE_SELECT } from '../src/sftp-api/sftp-api.service';
+import { SftpApiScheduler } from '../src/sftp-api/sftp-api.scheduler';
 import { SftpApiDto } from '../src/sftp-api/sftp-api.dto';
 import { SftpApiController } from '../src/sftp-api/sftp-api.controller';
 
@@ -261,4 +262,115 @@ test('SFTP to API cannot use a promotion source or one cleared by an administrat
   await assert.rejects(h.service.save(dto, actor), /SFTP de catálogo/);
   Object.assign(h.sftpApplication, { purpose: 'catalog', brandId: null, linksUpdatedAt: new Date() });
   await assert.rejects(h.service.save(dto, actor), /otra marca/);
+});
+
+function recoveryHarness() {
+  const h = harness();
+  const rule = { id: 'rule', ...dto, active: true, nextRunAt: new Date(Date.now() + 3600_000) };
+  const source = { id: 'source', mode: 'delta', trigger: 'scheduled', status: 'needs_review', finishedAt: new Date(Date.now() - 120_000) };
+  const files = [{ fileName: 'uncertain.csv' }, { fileName: 'unsent.csv' }];
+  const writes = [{ fileName: 'uncertain.csv' }];
+  let locked = false;
+  h.prisma.$queryRaw = async (query: TemplateStringsArray) => { assert.match(query.join('?'), /FOR UPDATE/); locked = true; };
+  h.prisma.sftpApiRule.findUnique = async () => rule;
+  h.prisma.sftpApiRule.update = async () => assert.fail('recovery must not move the schedule');
+  h.prisma.sftpApiRun = {
+    count: async () => 0,
+    findFirst: async ({ where, orderBy }: any) => {
+      assert.ok(locked);
+      assert.deepEqual(where, { ruleId: rule.id });
+      assert.equal(orderBy[0].createdAt, 'desc');
+      return h.saved.at(-1) ?? source;
+    },
+    create: async ({ data }: any) => {
+      const created = { id: 'recovery', ...data };
+      h.saved.push(created);
+      return created;
+    },
+  };
+  h.prisma.sftpApiProcessedFile = { findMany: async ({ where, select }: any) => {
+    assert.equal(where.ruleId, rule.id);
+    assert.equal(where.runId, source.id);
+    assert.deepEqual(where.status.in.sort(), ['failed', 'needs_review']);
+    assert.deepEqual(where.fileHash, { not: '' });
+    assert.equal(where.modifiedAt.lte - where.modifiedAt.gte, rule.maxFileAgeMinutes * 60_000);
+    assert.deepEqual(select, { fileName: true });
+    return files;
+  } };
+  h.prisma.sftpApiUpload = { findMany: async ({ where, select }: any) => {
+    assert.deepEqual(where, { runId: source.id, fileName: { in: files.map(f => f.fileName) }, endpoint: { not: '/v1/auth/authtoken/get' } });
+    assert.deepEqual(select, { fileName: true });
+    return writes;
+  } };
+  return { ...h, rule, source, files, writes };
+}
+
+test('one early recovery per scheduled interruption, even if the recovery itself fails', async () => {
+  for (const mode of ['delta', 'full'] as const) {
+    const h = recoveryHarness();
+    Object.assign(h.source, { mode, status: mode === 'full' ? 'failed' : 'needs_review' });
+    const run = await h.service.recover('rule', mode, 'source');
+    assert.equal(run?.queued, true);
+    assert.equal(run?.trigger, 'recovery');
+    assert.equal(run?.mode, mode);
+    assert.equal(h.saved[0].snapshot.recoveryOf, 'source');
+    Object.assign(h.saved[0], { status: 'failed', finishedAt: h.source.finishedAt });
+    assert.equal(await h.service.recover('rule', mode, 'source'), null);
+    assert.equal(await h.service.recover('rule', mode, 'recovery'), null);
+    assert.equal(h.saved.length, 1);
+  }
+});
+
+test('recovery skips audited or expired files and rechecks eligibility inside the rule lock', async () => {
+  const h = recoveryHarness();
+  const recover = () => h.service.recover('rule', 'delta', 'source');
+  assert.equal(await h.service.recover('rule', 'delta', ''), null);
+  assert.equal(await h.service.recover('rule', 'full', 'source'), null);
+  for (const change of [
+    { id: 'newer' }, { trigger: 'manual' }, { status: 'partial_failure' }, { status: 'running' },
+    { finishedAt: new Date() }, { finishedAt: new Date(Date.now() - 660_000) },
+  ]) {
+    const original = { ...h.source };
+    Object.assign(h.source, change);
+    assert.equal(await recover(), null);
+    Object.assign(h.source, original);
+  }
+  h.rule.active = false;
+  assert.equal(await recover(), null);
+  h.rule.active = true;
+  h.rule.nextRunAt = new Date(Date.now() - 1000);
+  assert.equal(await recover(), null);
+  h.rule.nextRunAt = new Date(Date.now() + 3600_000);
+  h.writes.push({ fileName: 'unsent.csv' });
+  assert.equal(await recover(), null);
+  h.files.length = 0;
+  assert.equal(await recover(), null);
+  assert.equal(h.saved.length, 0);
+});
+
+test('scheduler prioritizes normal runs and checks just the latest interruption per rule, one to ten minutes after completion', async () => {
+  const calls: string[] = [];
+  const due = new Date('2026-12-23T08:00:00Z');
+  const prisma = {
+    sftpApiRun: { findMany: async ({ where, orderBy }: any) => {
+      if (!where.trigger) return [{ id: 'pending' }];
+      assert.equal(where.trigger, 'scheduled');
+      assert.deepEqual(where.status.in.sort(), ['failed', 'needs_review']);
+      assert.equal(where.rule.active, true);
+      assert.equal(where.rule.brand.deletedAt, null);
+      const now = where.rule.nextRunAt.gt;
+      assert.equal(now - where.finishedAt.lte, 60_000);
+      assert.equal(now - where.finishedAt.gte, 600_000);
+      assert.deepEqual(orderBy, { finishedAt: 'desc' });
+      return [{ id: 'latest', ruleId: 'a', mode: 'delta' }, { id: 'old', ruleId: 'a', mode: 'full' }, { id: 'second', ruleId: 'b', mode: 'full' }];
+    } },
+    sftpApiRule: { findMany: async () => [{ id: 'due', nextRunAt: due, schedules: [{ time: '08:00', mode: 'full' }], timeZone: 'UTC' }] },
+  };
+  const service = {
+    enqueue: async (id: string) => { calls.push(id); },
+    run: async (id: string) => { calls.push(id); },
+    recover: async (id: string, mode: string, source: string) => { calls.push([id, mode, source].join('/')); },
+  };
+  await new SftpApiScheduler(prisma as any, service as any).tick();
+  assert.deepEqual(calls, ['pending', 'due', 'a/delta/latest', 'b/full/second']);
 });

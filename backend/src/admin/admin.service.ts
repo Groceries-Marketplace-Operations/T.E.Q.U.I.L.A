@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
-import { ExecutionType, StepStatus } from '@prisma/client';
+import { ExecutionType, Prisma, StepStatus } from '@prisma/client';
 import { pools, roles, deprioritizeJobs } from '../prisma/pool-control';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -23,7 +23,7 @@ export class AdminService {
           FILTER (WHERE pid <> pg_backend_pid()),0)::float8 AS age
       FROM pg_stat_activity
       WHERE datname = current_database() AND application_name IN
-        ('tequila-api','tequila-open','tequila-jobs','tequila-orders')
+        (${Prisma.join(roles.map(role => 'tequila-' + role))})
       GROUP BY application_name`;
     return {
       checkedAt: new Date(), throttled: deprioritizeJobs(),

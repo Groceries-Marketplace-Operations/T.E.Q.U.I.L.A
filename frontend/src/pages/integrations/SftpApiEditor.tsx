@@ -52,7 +52,7 @@ export default function SftpApiEditor({ rule, close, saved }: { rule?: Rule; clo
       </div>}
       {step === 1 && <>
         <div className="sftp-form-grid">
-          <label className="sftp-field">Antigüedad máxima del archivo (minutos)<input required type="number" min={1} max={525600} step={1} className="form-input" value={form.maxFileAgeMinutes} onChange={e => set('maxFileAgeMinutes', Number(e.target.value))} /><small>Se usa la última modificación reportada por el SFTP. Con 30, se leen archivos de hasta 30 minutos que coincidan con el regex y no estén registrados.</small></label>
+          <label className="sftp-field">Antigüedad máxima del archivo (minutos)<input required type="number" min={1} max={525600} step={1} className="form-input" value={form.maxFileAgeMinutes} onChange={e => set('maxFileAgeMinutes', Number(e.target.value))} /><small>Se cuenta desde la última modificación en el SFTP. Este límite también aplica a los archivos que quedaron sin enviar.</small></label>
           <label className="sftp-field">Regex de archivos<input required className="form-input sftp-mono" value={form.fileRegex} onChange={e => set('fileRegex', e.target.value)} /><small>Ejemplo: \.csv$ busca archivos CSV.</small></label>
           <label className="sftp-check sftp-wide"><input type="checkbox" checked={form.renameFile} onChange={e => set('renameFile', e.target.checked)} /> Cambiar nombre del archivo</label>
           {form.renameFile && <>

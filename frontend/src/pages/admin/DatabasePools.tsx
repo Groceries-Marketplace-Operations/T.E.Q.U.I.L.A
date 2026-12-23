@@ -3,15 +3,15 @@ import { useLang } from '../../i18n';
 import client from '../../api/client';
 
 const labels = {
-  es: { title: 'Conexiones a PostgreSQL', orders: 'Órdenes', api: 'Usuarios y API', open: 'Aperturas y CR', jobs: 'SFTP y automatizaciones',
+  es: { title: 'Conexiones a PostgreSQL', orders: 'Órdenes', api: 'Usuarios y API', open: 'Aperturas y CR', jobs: 'Otras automatizaciones', sftp: 'SFTP a API',
     busy: 'ocupadas', timeouts: 'Esperas agotadas', lock: 'Bloqueadas', latency: 'Latencia P95',
     help: 'Ocupadas sobre el límite de cada grupo. P95 incluye la espera y la consulta en las últimas 256 operaciones. Los tiempos agotados se cuentan desde el arranque.',
     reduced: 'Carga secundaria reducida para priorizar las órdenes', unavailable: 'No se pudieron consultar las conexiones.' },
-  en: { title: 'PostgreSQL connections', orders: 'Orders', api: 'Users and API', open: 'Openings and CR', jobs: 'SFTP and automations',
+  en: { title: 'PostgreSQL connections', orders: 'Orders', api: 'Users and API', open: 'Openings and CR', jobs: 'Other automations', sftp: 'SFTP to API',
     busy: 'busy', timeouts: 'Pool timeouts', lock: 'Blocked', latency: 'P95 latency',
     help: 'Busy connections out of the pool limit. P95 includes waiting and execution over the last 256 operations. Timeouts since startup.',
     reduced: 'Background work slowed to prioritize orders', unavailable: 'Could not load database connections.' },
-  zh: { title: 'PostgreSQL 连接', orders: '订单', api: '用户及 API', open: '开店和完成率', jobs: 'SFTP 和自动化',
+  zh: { title: 'PostgreSQL 连接', orders: '订单', api: '用户及 API', open: '开店和完成率', jobs: '其他自动化', sftp: 'SFTP 到 API',
     busy: '占用', timeouts: '连接池超时', lock: '阻塞', latency: 'P95 延迟',
     help: '各组已占用连接数与上限。P95 包括最近 256 次操作的等待与执行时间。超时数自启动时累计。',
     reduced: '已降低后台任务负载，优先处理订单', unavailable: '无法加载数据库连接。' },
@@ -20,7 +20,7 @@ const labels = {
 interface Snapshot {
   checkedAt: string;
   throttled: boolean;
-  pools: { role: 'api' | 'orders' | 'jobs' | 'open'; limit: number; busy: number;
+  pools: { role: 'api' | 'orders' | 'jobs' | 'open' | 'sftp'; limit: number; busy: number;
     locked: number; p95Ms: number | null; timeouts: number; pressure: boolean }[];
 }
 

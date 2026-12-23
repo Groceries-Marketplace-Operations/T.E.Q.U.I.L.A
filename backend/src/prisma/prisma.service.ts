@@ -1,6 +1,28 @@
 import { Injectable, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
-import { PrismaClient } from '@prisma/client';
-import { PoolRole, poolUrl, pools, yieldToOrders } from './pool-control';
+import { Prisma, PrismaClient } from '@prisma/client';
+import { PoolRole, poolUrl, pools, retryPoolWait, yieldToOrders } from './pool-control';
+
+export function workloadMiddleware(role: PoolRole): Prisma.Middleware {
+  return async (params, next) => {
+    const execute = () => pools[role].measure(() => next(params));
+    // Never wait or replay one statement of a batch or interactive transaction.
+    if (params.runInTransaction) return execute();
+    const read = params.action.startsWith('find') || params.action === 'count'
+      || params.action === 'aggregate' || params.action === 'groupBy';
+    if ((role === 'jobs' && params.action.startsWith('find')) || (role === 'sftp' && read)) {
+      await yieldToOrders();
+    }
+    if (role !== 'sftp') return execute();
+
+    // P2024 occurs before SQL starts. Retry only the standalone database
+    // operation, never a whole job, SFTP operation or request to DiDi.
+    const checkpoint = params.model?.startsWith('SftpApi') && (
+      params.action === 'update' || params.action === 'updateMany' ||
+      (params.action === 'createMany' && params.args?.skipDuplicates === true)
+    );
+    return read || checkpoint ? retryPoolWait(execute) : execute();
+  };
+}
 
 class WorkloadClient
   extends PrismaClient
@@ -9,13 +31,7 @@ class WorkloadClient
   constructor(role: PoolRole) {
     const url = process.env.DATABASE_URL;
     super(url ? { datasources: { db: { url: poolUrl(url, role) } } } : {});
-    this.$use(async (params, next) => {
-      // Don't sleep while holding a transaction, including an interactive transaction.
-      if (role === 'jobs' && !params.runInTransaction && params.action.startsWith('find')) {
-        await yieldToOrders();
-      }
-      return pools[role].measure(() => next(params));
-    });
+    this.$use(workloadMiddleware(role));
   }
 
   async onModuleInit() {
@@ -47,5 +63,11 @@ export class JobPrismaService extends WorkloadClient {
   constructor() { super('jobs'); }
 }
 
+@Injectable()
+export class SftpApiPrismaService extends WorkloadClient {
+  constructor() { super('sftp'); }
+}
+
 export const API_DATABASE = Symbol('API_DATABASE');
 export const useJobsPool = { provide: PrismaService, useExisting: JobPrismaService };
+export const useSftpApiPool = { provide: PrismaService, useClass: SftpApiPrismaService };

@@ -3,7 +3,6 @@ import { Actor, changeHistory, recordChanges } from '../integrations/brand-confi
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { Prisma } from '@prisma/client';
-import { retryRead } from '../prisma/pool-control';
 import { PrismaService } from '../prisma/prisma.service';
 import { SftpApiDto } from './sftp-api.dto';
 import { validateAdditionalProducts } from './sftp-api-products';
@@ -32,6 +31,10 @@ export const UPLOAD_SELECT = {
   itemCount: true, httpStatus: true, taskId: true, status: true, error: true,
   sentAt: true, sentAtMx: true, durationMs: true,
 } as const;
+
+export function recoveryWindow(now: Date) {
+  return { gte: new Date(now.getTime() - 10 * 60_000), lte: new Date(now.getTime() - 60_000) };
+}
 
 @Injectable()
 export class SftpApiService {
@@ -139,20 +142,60 @@ export class SftpApiService {
     } catch (error) { throw new BadRequestException((error as Error).message); }
   }
 
-  async run(id: string, mode: Mode, actorId?: string, dueAt?: Date) {
+  run(id: string, mode: Mode, actorId?: string, dueAt?: Date) {
+    return this.start(id, mode, { actorId, dueAt });
+  }
+
+  async recover(id: string, mode: Mode, sourceId: string) {
+    if (!sourceId) return null;
+    return this.start(id, mode, { recoveryOf: sourceId });
+  }
+
+  private async canRecover(tx: Prisma.TransactionClient, ruleId: string, sourceId: string, mode: Mode, maxAge: number, now: Date) {
+    // Check the latest run of ANY trigger while holding the same rule lock as
+    // normal starts. Even a failed recovery consumes this source's only retry.
+    const latest = await tx.sftpApiRun.findFirst({
+      where: { ruleId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: { id: true, mode: true, trigger: true, status: true, finishedAt: true },
+    });
+    const { gte, lte } = recoveryWindow(now);
+    if (latest?.id !== sourceId || latest.trigger !== 'scheduled' || latest.mode !== mode ||
+        !['failed', 'needs_review'].includes(latest.status) || !latest.finishedAt ||
+        latest.finishedAt < gte || latest.finishedAt > lte) return false;
+
+    // A delta file can have many batches. Any provider write, even an
+    // unconfirmed one, disqualifies that whole file from automatic replay.
+    const files = await tx.sftpApiProcessedFile.findMany({
+      where: { ruleId, runId: sourceId, status: { in: ['needs_review', 'failed'] }, fileHash: { not: '' },
+        modifiedAt: { gte: new Date(now.getTime() - maxAge * 60_000), lte: now } },
+      select: { fileName: true },
+    });
+    if (!files.length) return false;
+    const writes = await tx.sftpApiUpload.findMany({
+      where: { runId: sourceId, fileName: { in: files.map(f => f.fileName) }, endpoint: { not: '/v1/auth/authtoken/get' } },
+      select: { fileName: true },
+    });
+    const attempted = new Set(writes.map(w => w.fileName));
+    return files.some(f => !attempted.has(f.fileName));
+  }
+
+  private async start(id: string, mode: Mode, { actorId, dueAt, recoveryOf }: { actorId?: string; dueAt?: Date; recoveryOf?: string }) {
     try {
       const execution = await this.prisma.$transaction(async tx => {
-        // Row lock serializes manual starts, scheduled starts, and config snapshots.
-        await tx.$queryRaw`SELECT id FROM sftp_api_rule WHERE id = ${id}::uuid FOR UPDATE`;
-        const rule = await tx.sftpApiRule.findUnique({ where: { id } });
-        if (!rule) throw new NotFoundException('Configuración no encontrada');
+        const rule = await this.lockedRule(tx, id);
         if (dueAt && (!rule.active || rule.nextRunAt?.getTime() !== dueAt.getTime())) return null;
+        if (recoveryOf) {
+          const now = new Date();
+          if (!rule.active || !rule.nextRunAt || rule.nextRunAt <= now ||
+              !await this.canRecover(tx, id, recoveryOf, mode, rule.maxFileAgeMinutes, now)) return null;
+        }
         await resolveSftpApiApplications(tx, rule);
         const busy = await tx.sftpApiRun.count({ where: { ruleId: id, status: { in: ['pending', 'running'] } } });
         if (busy) throw new ConflictException('La marca ya tiene una ejecución pendiente o en curso');
         if (dueAt) await tx.sftpApiRule.update({ where: { id }, data: { nextRunAt: nextSchedule(rule.schedules as Schedule[], new Date(), rule.timeZone).at } });
-        return tx.sftpApiRun.create({ data: { ruleId: id, mode, trigger: dueAt ? 'scheduled' : 'manual', actorId,
-          snapshot: JSON.parse(JSON.stringify(rule)) as Prisma.InputJsonValue }, select: RUN_SELECT });
+        const snapshot = recoveryOf ? { ...rule, recoveryOf } : rule;
+        return tx.sftpApiRun.create({ data: { ruleId: id, mode, trigger: recoveryOf ? 'recovery' : dueAt ? 'scheduled' : 'manual', actorId,
+          snapshot: JSON.parse(JSON.stringify(snapshot)) as Prisma.InputJsonValue }, select: RUN_SELECT });
       });
       if (!execution) return null;
       // Persist first: the scheduler reconciles this row if Redis is unavailable.
@@ -178,8 +221,8 @@ export class SftpApiService {
     await this.detail(id);
     const where = { ruleId: id };
     const [data, total] = await Promise.all([
-      retryRead(() => this.prisma.sftpApiRun.findMany({ where, select: RUN_SELECT, orderBy: { createdAt: 'desc' }, skip: (page - 1) * 20, take: 20 })),
-      retryRead(() => this.prisma.sftpApiRun.count({ where })),
+      this.prisma.sftpApiRun.findMany({ where, select: RUN_SELECT, orderBy: { createdAt: 'desc' }, skip: (page - 1) * 20, take: 20 }),
+      this.prisma.sftpApiRun.count({ where }),
     ]);
     return { data, total, page };
   }
