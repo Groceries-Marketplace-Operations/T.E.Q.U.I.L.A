@@ -1,6 +1,8 @@
 import 'reflect-metadata';
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import { randomBytes } from 'node:crypto';
+import { encrypt } from '../src/common/crypto.util';
 import { checkStore, StoreMonitorScheduler } from '../src/integrations/store-monitor.scheduler';
 import { monitorKey, Reading } from '../src/integrations/store-monitor-readings';
 import { StoreMonitorQuery, StoreMonitorService } from '../src/integrations/store-monitor.service';
@@ -9,6 +11,9 @@ const store = {
   id: 'local', brandKey: 'uuid-brand', applicationId: 'uuid-app',
   shopId: '5764608074133016120', appShopId: '0097', appId: 'app', ciphertext: null,
 };
+
+const encryptionKey = randomBytes(32).toString('hex');
+const configured = { ...store, ciphertext: encrypt('mock-secret', encryptionKey) };
 
 test('independent checks only GET auth and detail, preserve IDs, verify closed and never submit a status change', async t => {
   const requests: string[] = [];
@@ -20,21 +25,21 @@ test('independent checks only GET auth and detail, preserve IDs, verify closed a
       : pathname.endsWith('get') ? { auth_token: 'mock-token' } : detail;
     return new Response(JSON.stringify({ errno: 0, data }));
   });
-  const reading = await checkStore(store, store.appId, 'mock-secret');
+  const reading = await checkStore(configured, encryptionKey);
   assert.equal(reading.reason, 'biz_closed');
   assert.doesNotMatch(JSON.stringify(reading), /mock-/);
   assert.deepEqual(requests, [
     'GET /v1/auth/authtoken/refresh', 'GET /v1/auth/authtoken/get', 'GET /v1/shop/shop/detail',
   ]);
   detail.biz_status = 1;
-  assert.equal((await checkStore(store, store.appId, 'mock-secret')).reason, 'biz_open');
+  assert.equal((await checkStore(configured, encryptionKey)).reason, 'biz_open');
   detail.shop_id = '5764608074133016121';
-  assert.equal((await checkStore(store, store.appId, 'mock-secret')).reason, 'identity');
+  assert.equal((await checkStore(configured, encryptionKey)).reason, 'identity');
 });
 
 test('rate limits, missing authorization and configuration do not fabricate closed stores or leak provider errors', async t => {
   const http = t.mock.method(globalThis, 'fetch', async () => new Response('not JSON', { status: 429 }));
-  const read = () => checkStore(store, store.appId, 'mock-secret');
+  const read = () => checkStore(configured, encryptionKey);
   assert.equal((await read()).reason, 'auth');
   http.mock.mockImplementation(async () => new Response('{"errno":10005}'));
   assert.equal((await read()).code, '10005');
@@ -43,7 +48,8 @@ test('rate limits, missing authorization and configuration do not fabricate clos
   assert.equal(auth.reason, 'auth');
   assert.equal(auth.code, '10101');
   assert.doesNotMatch(JSON.stringify(auth), /mock-secret/);
-  assert.equal((await checkStore(store, store.appId, null)).reason, 'configuration');
+  assert.equal((await checkStore(store)).reason, 'configuration');
+  assert.equal((await checkStore(configured, 'invalid-key')).reason, 'configuration');
   assert.equal(http.mock.callCount(), 3);
 });
 

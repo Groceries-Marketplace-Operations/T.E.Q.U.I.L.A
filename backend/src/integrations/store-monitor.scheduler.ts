@@ -14,12 +14,14 @@ interface Target extends MonitorShop {
 
 // Each request uses a fresh store token. Only the two auth GETs and the read-only
 // detail GET are reachable. Never store the token, provider payload or error text.
-export async function checkStore(shop: MonitorShop, appId: string | null, secret: string | null): Promise<Reading> {
+export async function checkStore(shop: Target, encryptionKey = process.env.APP_SECRET_ENCRYPTION_KEY): Promise<Reading> {
   const key = monitorKey(shop);
-  if (!appId || !secret) return { key, at: Date.now(), reason: 'configuration' };
+  // Decrypt only for this call. Never keep decrypted credentials on a work queue.
+  const secret = shop.ciphertext && openingSecret(shop.ciphertext, encryptionKey);
+  if (!shop.appId || !secret) return { key, at: Date.now(), reason: 'configuration' };
   let result: OpeningEvidence;
   try {
-    const token = await getAuthToken(appId, secret, shop.appShopId, AbortSignal.timeout(8000));
+    const token = await getAuthToken(shop.appId, secret, shop.appShopId, AbortSignal.timeout(8000));
     result = token ? await verifyOpening(shop, token) : { outcome: 'unverified', reason: 'auth' };
   } catch (err) {
     result = openingFailure(err, 'auth');
@@ -28,7 +30,6 @@ export async function checkStore(shop: MonitorShop, appId: string | null, secret
 }
 
 interface Lane {
-  secret: string | null;
   targets: Target[];
   active: number;
   after: number;
@@ -106,8 +107,7 @@ export class StoreMonitorScheduler {
     for (const shop of shops) {
       let lane = lanes.get(shop.applicationId);
       if (!lane) {
-        const secret = shop.ciphertext ? openingSecret(shop.ciphertext, process.env.APP_SECRET_ENCRYPTION_KEY) : null;
-        lane = { secret, targets: [], active: 0, after: 0 };
+        lane = { targets: [], active: 0, after: 0 };
         lanes.set(shop.applicationId, lane);
       }
       lane.targets.push(shop);
@@ -117,7 +117,7 @@ export class StoreMonitorScheduler {
     const start = (lane: Lane, shop: Target) => {
       lane.active++;
       lane.after = Date.now() + 215;
-      const task = checkStore(shop, shop.appId, lane.secret).then(result => {
+      const task = checkStore(shop).then(result => {
         // The shared auth client may receive a non-JSON throttle page without an errno.
         // Back off on ambiguous auth failures too, without labelling them as HTTP 429.
         if (result.code === '10005' || result.code === 'HTTP 429'
