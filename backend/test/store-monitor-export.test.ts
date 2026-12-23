@@ -18,12 +18,14 @@ async function read(rows: readonly ExportRow[]) {
 
 test('monitor preserves order, literal text, identifiers and CDMX dates across midnight', async () => {
   const sheet = await read([
-    sample,
-    { ...sample, shopId: '9000000000000000002', state: 'closed', reason: 'biz_closed' },
+    { ...sample, source: 'auto_open' },
+    { ...sample, shopId: '9000000000000000002', state: 'closed', reason: 'biz_closed', source: 'monitor' },
     { ...sample, shopId: '3', state: 'protected', reason: 'cr', recordedAt: null },
     { ...sample, shopId: '4', state: 'unknown', reason: 'auth', code: '00101' },
   ]);
-  assert.equal(sheet.autoFilter, 'A2:L6');
+  assert.equal(sheet.autoFilter, 'A2:M6');
+  assert.equal(sheet.getCell('M3').text, 'Auto Open');
+  assert.equal(sheet.getCell('M4').text, 'Monitor de tiendas');
   assert.equal(sheet.views[0].state, 'frozen');
   assert.equal(sheet.views[0].ySplit, 2);
   assert.equal(sheet.views[0].xSplit, 2);
@@ -60,7 +62,7 @@ test('Excel separates rejected openings from verified closures, retaining the pr
 test('an empty monitor export still provides headers and the time window', async () => {
   const sheet = await read([]);
   assert.equal(sheet.rowCount, 2);
-  assert.equal(sheet.autoFilter, 'A2:L2');
+  assert.equal(sheet.autoFilter, 'A2:M2');
   assert.match(sheet.getCell('E1').text, /8 h.*0 tiendas/);
   assert.equal(sheet.getCell('H2').value, 'Shop ID');
 });

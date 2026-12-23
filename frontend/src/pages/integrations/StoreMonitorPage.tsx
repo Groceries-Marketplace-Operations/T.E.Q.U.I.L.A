@@ -16,6 +16,7 @@ interface Report {
   asOf: string;
   lastVerified: string | null;
   liveStores: number;
+  independentReadings?: number;
   counts: Counts;
   closedByRejection: number;
   groups: (Counts & { key: string; name: string })[];
@@ -24,7 +25,7 @@ interface Report {
   rows: {
     name: string | null; country: string; city: string | null; brandName: string;
     shopId: string; appShopId: string; state: State; reason: MonitorLabel; code: string | null;
-    recordedAt: string | null; poolName: string | null;
+    recordedAt: string | null; source?: 'monitor' | 'auto_open' | null; poolName: string | null;
   }[];
   page: number; pageSize: number; total: number;
 }
@@ -178,11 +179,13 @@ export default function StoreMonitorPage() {
               <span>{number(metrics.verifiedClosed)} {label('closedVerified')}</span>
               <span>{number(metrics.rejected)} {label('closedRejected')}</span>
             </span>}
-            <span>{label('checked')} <b>{data.lastVerified ? time(new Date(data.lastVerified)) : '—'}</b></span>
-            <span><Icon name="refresh" /> {label('minute')} · {label('snapshot')} <b>{time(new Date(data.asOf))}</b></span>
+            {data.independentReadings != null && data.counts.total > 0 && <span>
+              {label('independentReadings')} <b>{number(data.independentReadings)} / {number(data.counts.total)}</b>
+            </span>}
+            <span>{label('checked')} <b>{data.lastVerified ? <time dateTime={data.lastVerified}>{time(new Date(data.lastVerified))}</time> : '—'}</b></span>
+            <span><Icon name="refresh" /> {label('minute')} · {label('snapshot')} <b><time dateTime={data.asOf}>{time(new Date(data.asOf))}</time></b></span>
           </div>
         </section>
-        {data.counts.total > 0 && !data.liveStores && !data.lastVerified && <div className="sm-notice"><Icon name="help" />{label('paused')}</div>}
         <div className="sm-layout">
           <section className="sm-surface sm-breakdown">
             <header className="sm-panel-heading">
@@ -220,7 +223,11 @@ export default function StoreMonitorPage() {
                   <td><span className={'sm-chip sm-' + row.state}>{label(`${row.state}One`)}</span>
                     <small>{label(row.reason)}{row.code && <> · <span className="sm-code">{label('code')} {row.code}</span></>}</small></td>
                   <td title={row.poolName || undefined}>{row.recordedAt
-                    ? <><time dateTime={row.recordedAt}>{time(new Date(row.recordedAt))}</time><small>{age(row.recordedAt)}</small></> : '—'}</td>
+                    ? <>
+                      <time dateTime={row.recordedAt}>{time(new Date(row.recordedAt))}</time>
+                      <small>{age(row.recordedAt)}</small>
+                      {row.source && <small>{label(row.source)}</small>}
+                    </> : '—'}</td>
                 </tr>)}</tbody>
               </table>
               {!data.rows.length && <div className="sm-empty">{label('empty')} {dirty && <button onClick={reset} className="sm-link">{label('clear')}</button>}</div>}

@@ -32,6 +32,8 @@ import { ForcedOpenProcessor } from './forced-open.processor';
 import { AutoOpenPoolsController } from './auto-open-pools.controller';
 import { AutoOpenPoolsService } from './auto-open-pools.service';
 import { StoreMonitorService } from './store-monitor.service';
+import { StoreMonitorReadings } from './store-monitor-readings';
+import { StoreMonitorScheduler } from './store-monitor.scheduler';
 import { AutoOpenVerificationProcessor } from './auto-open-verification.processor';
 import { AutoOpenOxxoProcessor } from './auto-open-oxxo.processor';
 import { OXXO_QUEUE } from './auto-open-scope';
@@ -53,6 +55,7 @@ import { NetoAutomationService } from './neto-automation.service';
     BullModule.registerQueue({ name: 'store-emergency' }),
     BullModule.registerQueue({ name: 'forced-open' }),
     BullModule.registerQueue({ name: 'auto-open' }, { name: OXXO_QUEUE }, { name: 'auto-open-verification' }),
+    BullModule.registerQueue({ name: 'store-monitor' }),
     PrismaModule,
     WebhooksModule,
     ConfigModule,
@@ -81,6 +84,8 @@ import { NetoAutomationService } from './neto-automation.service';
     ForcedOpenProcessor,
     AutoOpenPoolsService,
     StoreMonitorService,
+    StoreMonitorReadings,
+    StoreMonitorScheduler,
     AutoOpenSelectionService,
     AutoOpenProcessor,
     AutoOpenOxxoProcessor,

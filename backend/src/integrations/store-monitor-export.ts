@@ -2,6 +2,7 @@ import { Writable } from 'node:stream';
 import { setImmediate as yieldToIO } from 'node:timers/promises';
 
 export interface ExportRow {
+  source?: 'monitor' | 'auto_open' | null;
   country: string;
   brandId: string;
   brandName: string;
@@ -30,8 +31,8 @@ const reasons: Record<string, string> = {
   emergency: 'Emergencia activa',
   cr: 'Protección de CR activa',
   stale: 'Registro fuera de la ventana elegida',
-  inactive: 'Auto Open inactivo',
-  missing: 'Sin registro de Auto Open',
+  inactive: 'Sin consulta disponible',
+  missing: 'Sin registro de estado',
   pending: 'Verificación pendiente',
   previous_cr: 'Última apertura omitida por CR',
   previous_emergency: 'Última apertura omitida por emergencia',
@@ -73,7 +74,7 @@ export async function storeMonitorWorkbook(rows: readonly ExportRow[], asOf: Dat
   const columns: [string, number][] = [
     ['Marca', 30], ['Tienda', 42], ['Estado', 19], ['Motivo', 47], ['Último registro (CDMX)', 27],
     ['País', 11], ['Ciudad', 25], ['Shop ID', 25], ['App Shop ID', 21], ['Brand ID', 25],
-    ['Grupo de Auto Open', 32], ['Código', 16],
+    ['Grupo de Auto Open', 32], ['Código', 16], ['Fuente del registro', 25],
   ];
   sheet.columns = columns.map(([, width], i) => ({
     width, style: { numFmt: i === 4 ? 'dd/mm/yyyy hh:mm:ss' : '@', alignment: { vertical: 'middle', indent: 1 } },
@@ -83,7 +84,7 @@ export async function storeMonitorWorkbook(rows: readonly ExportRow[], asOf: Dat
     'Ventana de ' + hours + ' h   ·   ' + rows.length + (rows.length === 1 ? ' tienda' : ' tiendas'), null, null,
     'Cerrada incluye aperturas rechazadas. Consulta el motivo de cada tienda.',
   ]);
-  for (const range of ['A1:B1', 'C1:D1', 'E1:G1', 'H1:L1']) sheet.mergeCells(range);
+  for (const range of ['A1:B1', 'C1:D1', 'E1:G1', 'H1:M1']) sheet.mergeCells(range);
   info.height = 30;
   info.font = { bold: true, color: { argb: 'FF173349' } };
   info.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEAF1F6' } };
@@ -93,7 +94,7 @@ export async function storeMonitorWorkbook(rows: readonly ExportRow[], asOf: Dat
   header.height = 25;
   header.font = { bold: true, color: { argb: 'FFFFFFFF' } };
   header.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF173349' } };
-  sheet.autoFilter = 'A2:L' + (rows.length + 2);
+  sheet.autoFilter = 'A2:M' + (rows.length + 2);
   header.commit();
 
   for (const [index, item] of rows.entries()) {
@@ -102,6 +103,7 @@ export async function storeMonitorWorkbook(rows: readonly ExportRow[], asOf: Dat
       item.brandName, item.name, label, reasons[item.reason] ?? reasons.unverified,
       item.recordedAt ? excelDate(item.recordedAt) : null, item.country, item.city,
       item.shopId, item.appShopId, item.brandId, item.poolName, item.code,
+      item.source === 'monitor' ? 'Monitor de tiendas' : item.source === 'auto_open' ? 'Auto Open' : null,
     ]);
     row.height = 21;
     if (index % 2) row.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF5F8FA' } };

@@ -134,6 +134,7 @@ export async function getAuthToken(
   appSecret: string,
   appShopId: string,
   signal?: AbortSignal,
+  options?: { strictRead?: boolean },
 ): Promise<string> {
   const timestamp = String(Math.floor(Date.now() / 1000));
 
@@ -144,7 +145,9 @@ export async function getAuthToken(
   Object.entries(refreshParams).forEach(([k, v]) => refreshUrl.searchParams.set(k, v));
 
   const refreshEndpoint = 'GET /v1/auth/authtoken/refresh';
-  const refreshRes = await fetchWithEndpointContext(refreshEndpoint, refreshUrl, { signal });
+  const init: RequestInit = options?.strictRead ? { signal, method: 'GET', redirect: 'error' } : { signal };
+  const refreshRes = await fetchWithEndpointContext(refreshEndpoint, refreshUrl, init);
+  if (options?.strictRead && refreshRes.status === 429) throw new Error('HTTP 429');
   const refreshBody = parseJsonKeepingIds(await refreshRes.text());
   if (!refreshRes.ok || refreshBody.errno !== 0) {
     throw new Error(
@@ -160,7 +163,8 @@ export async function getAuthToken(
   Object.entries(getParams).forEach(([k, v]) => getUrl.searchParams.set(k, v));
 
   const getEndpoint = 'GET /v1/auth/authtoken/get';
-  const getRes = await fetchWithEndpointContext(getEndpoint, getUrl, { signal });
+  const getRes = await fetchWithEndpointContext(getEndpoint, getUrl, init);
+  if (options?.strictRead && getRes.status === 429) throw new Error('HTTP 429');
   const getBody = parseJsonKeepingIds(await getRes.text());
   if (!getRes.ok || getBody.errno !== 0) {
     throw new Error(
