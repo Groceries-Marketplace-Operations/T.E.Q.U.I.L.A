@@ -110,12 +110,12 @@ export default function SearchableSelect({
           disabled={disabled}
           value={visibleValue}
           placeholder={open ? (searchPlaceholder ?? placeholder) : placeholder}
-          onFocus={event => {
+          onFocus={() => {
             setOpen(true);
             setQuery('');
             setActiveIndex(0);
             onSearchChange?.('');
-            window.requestAnimationFrame(() => event.currentTarget.select());
+            window.requestAnimationFrame(() => inputRef.current?.select());
           }}
           onChange={event => {
             if (value) onChange('');

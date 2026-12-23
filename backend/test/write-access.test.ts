@@ -5,6 +5,7 @@ import { ExecutionContext, Type } from '@nestjs/common';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { Reflector } from '@nestjs/core';
 import { AccountRole } from '@prisma/client';
+import { AutoOpenPoolsController } from '../src/integrations/auto-open-pools.controller';
 import { PermissionAccessService } from '../src/access-control/permission-access.service';
 import { RolesGuard } from '../src/auth/guards/roles.guard';
 import { WriteAccessGuard } from '../src/auth/guards/write-access.guard';
@@ -81,6 +82,17 @@ test('only authorized administrators may change schedules, categories or delete 
   assert.equal(await allowed(ShopsController, 'remove', 'admin', update), false);
   assert.equal(await allowed(ShopsController, 'remove', 'admin', [...view, 'brands.delete']), true);
   assert.equal(await allowed(ShopsController, 'remove', 'bpo', [...view, 'brands.delete']), false);
+});
+
+test('reading and exporting the store monitor do not grant operational actions', async () => {
+  const view = ['integrations.forced_open'];
+  for (const action of ['storeMonitor', 'downloadMonitor'] as const) {
+    assert.equal(await allowed(AutoOpenPoolsController, action, 'admin', []), false);
+    assert.equal(await allowed(AutoOpenPoolsController, action, 'bpo', view), true);
+    assert.equal(await allowed(AutoOpenPoolsController, action, 'super_admin', []), true);
+  }
+  assert.equal(await allowed(AutoOpenPoolsController, 'runNow', 'bpo', view), false);
+  assert.equal(await allowed(AutoOpenPoolsController, 'update', 'bpo', view), false);
 });
 
 test('forced opening requires its execution permission and administrator role', async () => {

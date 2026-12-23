@@ -31,6 +31,7 @@ import { ForcedOpenService } from './forced-open.service';
 import { ForcedOpenProcessor } from './forced-open.processor';
 import { AutoOpenPoolsController } from './auto-open-pools.controller';
 import { AutoOpenPoolsService } from './auto-open-pools.service';
+import { StoreMonitorService } from './store-monitor.service';
 import { AutoOpenVerificationProcessor } from './auto-open-verification.processor';
 import { AutoOpenOxxoProcessor } from './auto-open-oxxo.processor';
 import { OXXO_QUEUE } from './auto-open-scope';
@@ -79,6 +80,7 @@ import { NetoAutomationService } from './neto-automation.service';
     ForcedOpenService,
     ForcedOpenProcessor,
     AutoOpenPoolsService,
+    StoreMonitorService,
     AutoOpenSelectionService,
     AutoOpenProcessor,
     AutoOpenOxxoProcessor,

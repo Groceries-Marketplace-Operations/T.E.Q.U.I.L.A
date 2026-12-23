@@ -33,6 +33,7 @@ import StoreEmergenciesPage from './pages/integrations/StoreEmergenciesPage';
 import SftpApplicationsPage from './pages/admin/SftpApplicationsPage';
 import ForcedOpenStoresPage from './pages/integrations/ForcedOpenStoresPage';
 import IntegrationsPage from './pages/integrations/IntegrationsPage';
+import { lazy, Suspense } from 'react';
 import FileIntegrationsPage from './pages/integrations/FileIntegrationsPage';
 import PromotionApiPage from './pages/integrations/PromotionApiPage';
 import PermissionRoute from './auth/PermissionRoute';
@@ -50,6 +51,7 @@ import StockControlPage from './pages/integrations/StockControlPage';
 import SftpDictionaryPage from './pages/integrations/SftpDictionaryPage';
 import PromoManagerPage from './pages/integrations/PromoManagerPage';
 
+const StoreMonitorPage = lazy(() => import('./pages/integrations/StoreMonitorPage'));
 const qc = new QueryClient({ defaultOptions: { queries: { retry: 1, staleTime: 30_000 } } });
 
 const protectedPage = (permission: string | string[], page: React.ReactNode) => <PermissionRoute permission={permission}>{page}</PermissionRoute>;
@@ -107,6 +109,9 @@ export default function App() {
               <Route path="applications" element={protectedPage('applications.manage', <ApplicationsPage />)} />
               <Route path="applications/webhook-logs" element={protectedPage('applications.update', <OrderWebhookLogsPage />)} />
               <Route path="integrations/auto-open" element={protectedPage('integrations.forced_open', <IntegrationsPage />)} />
+              <Route path="integrations/store-monitor" element={protectedPage('integrations.forced_open',
+                <Suspense fallback={<main className="main-content" aria-busy="true" />}><StoreMonitorPage /></Suspense>
+              )} />
               <Route path="integrations/completion-rate" element={protectedPage('integrations.completion_rate', <CompletionRatePage />)} />
               <Route path="integrations/forced-open" element={protectedPage('integrations.forced_open', <ForcedOpenStoresPage />)} />
               <Route path="integrations/auto-turn-off" element={protectedPage('integrations.auto_turn_off', <AutoTurnOffItemsPage />)} />

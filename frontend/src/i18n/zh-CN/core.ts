@@ -90,6 +90,7 @@ export const zhCNCore: Record<string, string> = {
   'nav.integrations': '集成',
   'nav.autoTurnOffItems': '自动下架商品',
   'nav.autoOpenStores': '自动开启店铺',
+  'nav.storeMonitor': '店铺营业监控',
   'nav.forcedOpenStores': '强制开启店铺',
   'nav.storeOnboarding': '店铺入驻',
   'nav.autoStoresFetch': '自动获取店铺',

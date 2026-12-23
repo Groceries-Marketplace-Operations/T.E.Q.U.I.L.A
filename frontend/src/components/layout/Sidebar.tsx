@@ -19,6 +19,12 @@ const IconTag = () => (
     <line x1="7" y1="7" x2="7.01" y2="7"/>
   </svg>
 );
+const IconStoreMonitor = () => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="2" y="3" width="20" height="14" rx="2"/>
+    <path d="M5 10h3l2-4 3 8 2-4h4M12 17v4M8 21h8"/>
+  </svg>
+);
 const IconBriefcase = () => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
     <rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"/>
@@ -208,6 +214,9 @@ export default function Sidebar() {
           <div className="sidebar-section-label">{t('nav.integrations')}</div>
           {can('integrations.forced_open') && <NavLink to="/integrations/auto-open" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
             <IconBriefcase /> {t('nav.autoOpenStores')}
+          </NavLink>}
+          {can('integrations.forced_open') && <NavLink to="/integrations/store-monitor" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
+            <IconStoreMonitor /> {t('nav.storeMonitor')}
           </NavLink>}
           {(isSA || roles.includes('admin')) && can('integrations.forced_open') && <NavLink to="/integrations/forced-open" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
             <IconBriefcase /> {t('nav.forcedOpenStores')}

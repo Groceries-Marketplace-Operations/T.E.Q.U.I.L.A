@@ -1,4 +1,5 @@
 import { useState, useMemo, useRef, useCallback } from 'react';
+import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import Topbar from '../../components/layout/Topbar';
 import Modal from '../../components/ui/Modal';
@@ -436,9 +437,12 @@ export default function IntegrationsPage() {
               : lang === 'zh-CN' ? '安排开店并查看各店铺在 DiDi 的结果。' : 'Schedule openings and review DiDi results for each store.'}</p>
           </div>
           {tab === 'auto-open' && (
-            <button className="btn btn-primary" onClick={openCreate}>
-              + {t('pages.integrations.newPool')}
-            </button>
+            <div className="page-actions" style={{ flexWrap: 'wrap' }}>
+              <Link className="btn btn-ghost" to="/integrations/store-monitor">{t('nav.storeMonitor')}</Link>
+              <button className="btn btn-primary" onClick={openCreate}>
+                + {t('pages.integrations.newPool')}
+              </button>
+            </div>
           )}
         </div>
 
