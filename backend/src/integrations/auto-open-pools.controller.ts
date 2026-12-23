@@ -9,6 +9,8 @@ import { RolesGuard } from '../auth/guards/roles.guard';
 import { Permissions } from '../access-control/permissions.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { AutoOpenPoolsService } from './auto-open-pools.service';
+import { StoreMonitorQuery, StoreMonitorService } from './store-monitor.service';
+import { storeMonitorWorkbook } from './store-monitor-export';
 import { CreatePoolDto } from './dto/create-pool.dto';
 import { UpdatePoolDto } from './dto/update-pool.dto';
 import { SendNotificationDto } from './dto/send-notification.dto';
@@ -18,7 +20,24 @@ import { ListAutoOpenStoresDto } from './dto/list-auto-open-stores.dto';
 @Controller('integrations/auto-open')
 @Permissions('integrations.forced_open')
 export class AutoOpenPoolsController {
-  constructor(private svc: AutoOpenPoolsService) {}
+  constructor(private svc: AutoOpenPoolsService, private readonly monitor: StoreMonitorService) {}
+
+  @Get('monitor')
+  @Header('Cache-Control', 'private, no-store')
+  async storeMonitor(@Query() query: StoreMonitorQuery) {
+    return (await this.monitor.read(query)).response;
+  }
+
+  @Get('monitor.xlsx')
+  @Header('Cache-Control', 'private, no-store')
+  async downloadMonitor(@Query() query: StoreMonitorQuery) {
+    const { download, response } = await this.monitor.read(query);
+    const data = await storeMonitorWorkbook(download(), response.asOf, query.hours);
+    return new StreamableFile(data, {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      disposition: 'attachment; filename="Tequila-stores.xlsx"',
+    });
+  }
 
   @Get('capabilities')
   @Roles(AccountRole.admin, AccountRole.super_admin)
