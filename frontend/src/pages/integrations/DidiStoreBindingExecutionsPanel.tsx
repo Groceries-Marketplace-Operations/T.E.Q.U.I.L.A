@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { didiStoreBindingsApi } from '../../api';
+import { shopNotFound } from './didi-binding-registration';
 import type {
   DidiStoreBindingAction,
   DidiStoreBindingExecution,
@@ -317,6 +318,12 @@ export default function DidiStoreBindingExecutionsPanel({
       {execution.unconfirmedShops > 0 && <div style={{ ...warningStyle, marginTop: 11 }}>
         Hay {execution.unconfirmedShops.toLocaleString('es-MX')} tienda(s) sin confirmación. Revisa su estado antes de decidir cualquier acción; Guaro no las agrega al reintento manual.
       </div>}
+      {items.data.some(item => shopNotFound(execution.action, item.message)) && (
+        <div role="status" style={{ ...warningStyle, marginTop: 11 }}>
+          <strong>DiDi no encontró una o más tiendas (10001).</strong> Verifica que los Shop ID estén dados de alta en DiDi para esta aplicación y conserven los 19 dígitos.
+          {' '}DiDi puede rechazar todo un lote sin indicar qué ID falló. Revisa los vínculos antes de reintentar.
+        </div>
+      )}
       {panelMessage && <div role="status" style={{ ...warningStyle, marginTop: 11 }}>{panelMessage}</div>}
 
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'end', flexWrap: 'wrap', marginTop: 15 }}>

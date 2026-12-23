@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
 import { PermissionAccessService } from '../access-control/permission-access.service';
 import { Permissions } from '../access-control/permissions.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -31,6 +31,13 @@ export class DidiStoreBindingsController {
     private readonly permissionAccess: PermissionAccessService,
   ) {}
 
+  // PermissionAccessService.can accepts alternatives. Registration needs both
+  // grants, in addition to the existing route and DiDi production checks.
+  private async mayRegisterShops(user: JwtUser) {
+    return await this.permissionAccess.can(user, ['brands.view'])
+      && await this.permissionAccess.can(user, ['brands.update']);
+  }
+
   @Get('shops')
   async shops(@Query() dto: ListDidiBoundStoresDto, @CurrentUser() user: JwtUser) {
     const executePermissionAllowed = await this.permissionAccess.can(user, ['integrations.custom.execute']);
@@ -40,7 +47,8 @@ export class DidiStoreBindingsController {
   @Get('local-shops')
   async localShops(@Query() dto: ListDidiLocalStoresDto, @CurrentUser() user: JwtUser) {
     const executePermissionAllowed = await this.permissionAccess.can(user, ['integrations.custom.execute']);
-    return this.service.listLocalStores(dto, user.roles, executePermissionAllowed);
+    const registerAllowed = executePermissionAllowed && await this.mayRegisterShops(user);
+    return this.service.listLocalStores(dto, user.roles, executePermissionAllowed, registerAllowed);
   }
 
   @Get('local-shops/selection')
@@ -76,7 +84,10 @@ export class DidiStoreBindingsController {
 
   @Post('executions')
   @Permissions('integrations.custom.execute')
-  createExecution(@Body() dto: CreateDidiStoreBindingExecutionDto, @CurrentUser() user: JwtUser) {
+  async createExecution(@Body() dto: CreateDidiStoreBindingExecutionDto, @CurrentUser() user: JwtUser) {
+    if (dto.registrationBrandId !== undefined && !await this.mayRegisterShops(user)) {
+      throw new ForbiddenException('Necesitas permisos para consultar y editar marcas para registrar tiendas.');
+    }
     return this.executions.create(dto, user.id, user.roles);
   }
 

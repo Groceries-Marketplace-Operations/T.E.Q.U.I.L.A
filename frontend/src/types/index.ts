@@ -383,8 +383,11 @@ export interface DidiStoreBindingShop {
   mappingConflict?: boolean;
 }
 
+export type DidiBindingRegistrationBrand = Pick<Brand, 'id' | 'brandId' | 'brandName'>;
+
 export interface DidiStoreBindingShopsResponse {
   source?: 'local' | 'remote';
+  registrationBrands?: DidiBindingRegistrationBrand[];
   application?: {
     id: string;
     appId: string;
@@ -487,6 +490,7 @@ export interface DidiStoreBindingExecutionItem {
 export interface DidiStoreBindingExecutionCreateRequest {
   idempotencyKey: string;
   applicationId: string;
+  registrationBrandId?: string;
   action: DidiStoreBindingAction;
   shops: Array<{ shopId: string; appShopId: string; remotePageNo?: number }>;
   confirmation: string;

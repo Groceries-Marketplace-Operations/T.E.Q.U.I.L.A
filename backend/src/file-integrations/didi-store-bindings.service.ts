@@ -1,9 +1,10 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { AccountRole, DidiBindingEnvironment, Prisma } from '@prisma/client';
+import { AccountRole, Country, DidiBindingEnvironment, Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'crypto';
 import { decrypt } from '../common/crypto.util';
 import { PrismaService } from '../prisma/prisma.service';
+import { lockShopDownloadScope } from '../shops/didi-shop-brand';
 import {
   DIDI_BASE,
   fetchWithEndpointContext,
@@ -47,7 +48,7 @@ interface BindingApplication {
   id: string;
   appId: string;
   appName: string;
-  country: string;
+  country: Country;
   encryptedSecret: string;
   environment: 'test' | 'production';
   nameSignalsTest: boolean;
@@ -56,6 +57,11 @@ interface BindingApplication {
 interface ValidatedLocalMapping {
   shopId: string;
   appShopId: string;
+}
+
+export interface BindRegistrationBrand {
+  id: string;
+  brandId: string;
 }
 
 export interface BoundShop {
@@ -180,8 +186,10 @@ export class DidiStoreBindingsService {
     dto: ListDidiLocalStoresDto,
     actorRoles: AccountRole[] = [],
     executePermissionAllowed = false,
+    registerAllowed = false,
   ) {
     const application = await this.application(dto.applicationId);
+    const guards = this.guardStatus(application, actorRoles, executePermissionAllowed);
     const query = dto.q?.trim();
     const where: Prisma.ShopWhereInput = {
       deletedAt: null,
@@ -202,7 +210,7 @@ export class DidiStoreBindingsService {
       } : {}),
     };
     const skip = (dto.pageNo - 1) * dto.pageSize;
-    const [localShops, total] = await Promise.all([
+    const [localShops, total, registrationBrands] = await Promise.all([
       this.prisma.shop.findMany({
         where,
         select: {
@@ -217,6 +225,13 @@ export class DidiStoreBindingsService {
         take: dto.pageSize,
       }),
       this.prisma.shop.count({ where }),
+      registerAllowed && guards.canBind
+        ? this.prisma.brand.findMany({
+          where: { applicationId: application.id, country: application.country, deletedAt: null },
+          select: { id: true, brandId: true, brandName: true },
+          orderBy: [{ brandName: 'asc' }, { brandId: 'asc' }],
+        })
+        : undefined,
     ]);
     const visibleAppShopIds = [...new Set(localShops.map(shop => shop.appShopId))];
     const visibleMappings = visibleAppShopIds.length
@@ -238,7 +253,8 @@ export class DidiStoreBindingsService {
     return {
       source: 'local' as const,
       application: this.publicApplication(application),
-      guards: this.guardStatus(application, actorRoles, executePermissionAllowed),
+      guards,
+      ...(registrationBrands ? { registrationBrands } : {}),
       pageNo: dto.pageNo,
       pageSize: dto.pageSize,
       totalPages: Math.max(1, Math.ceil(total / dto.pageSize)),
@@ -430,7 +446,22 @@ export class DidiStoreBindingsService {
     if (discoverUnbindPages && (dto.action !== 'unbind' || dto.shops.some(shop => shop.remotePageNo !== undefined))) {
       throw new BadRequestException('Unbind rápido obtiene las páginas de DiDi en segundo plano.');
     }
+    if (dto.registrationBrandId !== undefined && dto.action !== 'bind') {
+      throw new BadRequestException('El registro de tiendas solo se permite al vincular.');
+    }
     const application = await this.application(dto.applicationId);
+    const registrationBrand = dto.registrationBrandId !== undefined
+      ? await this.prisma.brand.findFirst({
+        where: {
+          id: dto.registrationBrandId, applicationId: application.id,
+          country: application.country, deletedAt: null,
+        },
+        select: { id: true, brandId: true, brandName: true },
+      })
+      : null;
+    if (dto.registrationBrandId !== undefined && !registrationBrand) {
+      throw new BadRequestException('Elige una marca activa del mismo país vinculada a esta aplicación.');
+    }
     this.assertWriteAllowed(
       application,
       dto.confirmation,
@@ -439,16 +470,43 @@ export class DidiStoreBindingsService {
       dto.reason,
       dto.productionAcknowledged,
       actorRoles,
+      registrationBrand?.brandId,
     );
-    await this.assertLocalMappings(application, dto.shops);
+    // Registration verifies the complete batch inside the same transaction as
+    // the new rows, execution, and audit. The ordinary flow still checks here.
+    if (!registrationBrand) await this.assertLocalMappings(application, dto.shops);
     return {
       application: this.publicApplication(application),
+      registrationBrand,
       environment: application.environment,
       batchFingerprint: fingerprintBindingBatch(dto.shops),
       applicationSnapshotFingerprint: createHash('sha256')
         .update(`${application.appId}\u0000${application.encryptedSecret}`)
         .digest('hex'),
     };
+  }
+
+  async registerMissingShops(
+    tx: Prisma.TransactionClient,
+    application: Pick<BindingApplication, 'id' | 'appId' | 'environment' | 'country'>,
+    brand: BindRegistrationBrand,
+    shops: ValidatedLocalMapping[],
+    actorId: string,
+  ) {
+    // Serialize with catalog sync, then pin the brand/application relationship.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`guaro:shop-sync:${brand.id}`}, 0))`;
+    await lockShopDownloadScope(tx, brand, application);
+    // ON CONFLICT never changes an existing pair. Recheck *every* row including
+    // skipped inserts so an incompatible or archived mapping rolls back the lot.
+    const created = await tx.shop.createManyAndReturn({
+      data: shops.map(({ shopId, appShopId }) => ({
+        shopId, appShopId, brandId: brand.id, createdById: actorId, status: 'lead' as const,
+      })),
+      select: { shopId: true },
+      skipDuplicates: true,
+    });
+    await this.assertLocalMappings(application, shops, brand, tx);
+    return created.map(row => row.shopId);
   }
 
   async discoverDurableUnbindPages(
@@ -534,6 +592,7 @@ export class DidiStoreBindingsService {
     expectedEnvironment: 'test' | 'production',
     expectedApplicationSnapshotFingerprint?: string,
     beforeSubmit?: () => Promise<void>,
+    registrationBrand?: BindRegistrationBrand,
   ): Promise<DidiBindingResult[]> {
     const application = await this.assertDurableRuntimeAllowed(
       applicationId,
@@ -541,7 +600,7 @@ export class DidiStoreBindingsService {
       expectedEnvironment,
       expectedApplicationSnapshotFingerprint,
     );
-    await this.assertLocalMappings(application, shops);
+    await this.assertLocalMappings(application, shops, registrationBrand);
     let secret = '';
     let postStarted = false;
     let explicitDecisionReceived = false;
@@ -556,7 +615,7 @@ export class DidiStoreBindingsService {
             expectedEnvironment,
             expectedApplicationSnapshotFingerprint,
           );
-          await this.assertLocalMappings(retryApplication, shops);
+          await this.assertLocalMappings(retryApplication, shops, registrationBrand);
         }
         const request = buildBindRequest(application.appId, secret, shops);
         if (!submissionBoundaryPersisted && beforeSubmit) {
@@ -987,7 +1046,7 @@ export class DidiStoreBindingsService {
       id: application.id,
       appId: application.appId,
       appName: application.appName,
-      country: String(application.country),
+      country: application.country,
       encryptedSecret: application.appSecret,
       environment,
       nameSignalsTest: namedTest,
@@ -1041,6 +1100,7 @@ export class DidiStoreBindingsService {
     reason?: string,
     productionAcknowledged?: boolean,
     actorRoles: AccountRole[] = [],
+    registrationBrandId?: string,
   ) {
     if (!this.writesEnabled) {
       throw new ForbiddenException('DiDi store binding writes are disabled by DIDI_STORE_BINDINGS_ENABLED');
@@ -1067,30 +1127,32 @@ export class DidiStoreBindingsService {
       shops,
       application.environment,
       application.appId,
-    );
+    ) + (registrationBrandId !== undefined ? ` MARCA ${registrationBrandId}` : '');
     if (confirmation !== expected) {
       throw new BadRequestException(`Confirmation must exactly match: ${expected}`);
     }
   }
 
   private async assertLocalMappings(
-    application: BindingApplication,
+    application: Pick<BindingApplication, 'id' | 'environment' | 'country'>,
     shops: DidiBindingShopInput[],
+    registrationBrand?: BindRegistrationBrand,
+    db: Prisma.TransactionClient = this.prisma,
   ): Promise<ValidatedLocalMapping[]> {
     const requestedByShopId = new Map(shops.filter(shop => shop.shopId).map(shop => [shop.shopId as string, shop]));
     if (!requestedByShopId.size) return [];
     const requestedAppShopIds = [...new Set(shops.map(shop => shop.appShopId))];
     const [localShops, activeAppShopMappings] = await Promise.all([
-      this.prisma.shop.findMany({
+      db.shop.findMany({
         where: { shopId: { in: [...requestedByShopId.keys()] } },
         select: {
           shopId: true,
           appShopId: true,
           deletedAt: true,
-          brand: { select: { applicationId: true, deletedAt: true } },
+          brand: { select: { id: true, brandId: true, applicationId: true, country: true, deletedAt: true } },
         },
       }),
-      this.prisma.shop.findMany({
+      db.shop.findMany({
         where: {
           deletedAt: null,
           appShopId: { in: requestedAppShopIds },
@@ -1127,6 +1189,9 @@ export class DidiStoreBindingsService {
       const shopId = requested.shopId as string;
       const local = localByShopId.get(shopId);
       if (!local) {
+        if (registrationBrand) {
+          throw new ConflictException(`No se pudo registrar ${shopId}. Revisa si el App Shop ID ${requested.appShopId} ya pertenece a otra tienda, incluso una archivada.`);
+        }
         if (application.environment === 'production') {
           throw new BadRequestException(`shopId ${shopId} has no local mapping for this production Application`);
         }
@@ -1137,6 +1202,11 @@ export class DidiStoreBindingsService {
       }
       if (local.brand.deletedAt) {
         throw new BadRequestException(`shopId ${local.shopId} belongs to a soft-deleted local Brand`);
+      }
+      if (registrationBrand && (local.brand.id !== registrationBrand.id
+        || local.brand.brandId !== registrationBrand.brandId || local.brand.applicationId !== application.id
+        || local.brand.country !== application.country)) {
+        throw new ConflictException(`La tienda ${shopId} no pertenece a la marca y aplicación confirmadas. Revisa la selección.`);
       }
       if (application.environment === 'production' && local.brand.applicationId !== application.id) {
         throw new BadRequestException(

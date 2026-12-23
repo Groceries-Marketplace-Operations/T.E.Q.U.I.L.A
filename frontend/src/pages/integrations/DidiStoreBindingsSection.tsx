@@ -2,6 +2,7 @@ import { type ChangeEvent, type FormEvent, useDeferredValue, useMemo, useState }
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { didiStoreBindingsApi } from '../../api';
 import Modal from '../../components/ui/Modal';
+import SearchableSelect from '../../components/ui/SearchableSelect';
 import type {
   Application,
   DidiStoreBindingAction,
@@ -12,6 +13,7 @@ import type {
 import ApplicationSearchField from './ApplicationSearchField';
 import DidiStoreBindingExecutionsPanel from './DidiStoreBindingExecutionsPanel';
 import DidiQuickUnbindSection from './DidiQuickUnbindSection';
+import { confirmationPhrase, registrationBrands } from './didi-binding-registration';
 
 type Operation = DidiStoreBindingAction;
 
@@ -175,21 +177,6 @@ function newIdempotencyKey() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function confirmationPhrase(
-  operation: Operation,
-  count: number,
-  environment?: string,
-  appId?: string,
-  shopId?: string,
-  batchFingerprint?: string,
-) {
-  const action = `${operation === 'bind' ? 'VINCULAR' : 'DESVINCULAR'} ${count} TIENDAS`;
-  if (environment !== 'production') return action;
-  return operation === 'unbind' && count === 1
-    ? `PRODUCCION ${action} APP_ID ${appId ?? ''} SHOP_ID ${shopId ?? ''}`
-    : `PRODUCCION ${action} APP_ID ${appId ?? ''} LOTE ${batchFingerprint ?? ''}`;
-}
-
 function canonicalBatch(shops: Array<Pick<DidiStoreBindingShop, 'shopId' | 'appShopId'>>) {
   return shops
     .map(shop => `${shop.shopId}\u0000${shop.appShopId}`)
@@ -226,12 +213,16 @@ export default function DidiStoreBindingsSection() {
   const [applicationId, setApplicationId] = useState('');
   const [applicationSearch, setApplicationSearch] = useState('');
   const [application, setApplication] = useState<Application | null>(null);
+  // null = regular Bind. An empty string requires the user to select a brand.
+  const [registrationBrandId, setRegistrationBrandId] = useState<string | null>(null);
+  const registering = operation === 'bind' && registrationBrandId !== null;
   const [shopsLoadRequested, setShopsLoadRequested] = useState(false);
   const [shopPage, setShopPage] = useState(1);
   const [pageDraft, setPageDraft] = useState('1');
   const [selectedListShops, setSelectedListShops] = useState<Map<string, SelectedListShop>>(() => new Map());
   const [manualInput, setManualInput] = useState('');
   const [importMessage, setImportMessage] = useState('');
+  const [readingFile, setReadingFile] = useState(false);
   const [selectionNotice, setSelectionNotice] = useState('');
   const [shopSearch, setShopSearch] = useState('');
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -331,6 +322,7 @@ export default function DidiStoreBindingsSection() {
     retry: false,
     onSuccess: (response, variables) => {
       setActiveExecutionId(response.data.execution.id);
+      setRegistrationBrandId(null);
       setConfirmOpen(false);
       setConfirmation('');
       setRiskAcknowledged(false);
@@ -347,6 +339,11 @@ export default function DidiStoreBindingsSection() {
       void queryClient.invalidateQueries({
         queryKey: ['didi-store-bindings', 'executions', variables.applicationId],
       });
+      if (variables.registrationBrandId) {
+        void queryClient.invalidateQueries({ queryKey: ['brands'] });
+        void queryClient.invalidateQueries({ queryKey: ['brand', variables.registrationBrandId] });
+        void queryClient.invalidateQueries({ queryKey: ['shops', { brandId: variables.registrationBrandId }] });
+      }
     },
     onError: reason => {
       setBatchError(`${apiError(reason, 'No se pudo confirmar la creación de la operación.')} La clave idempotente se conserva: puedes volver a enviarla sin duplicar el trabajo.`);
@@ -389,11 +386,12 @@ export default function DidiStoreBindingsSection() {
   });
 
   const selectApplication = (id: string, label: string, value?: Application) => {
-    if (confirmOpen || mutation.isPending) return;
+    if (confirmOpen || mutation.isPending || readingFile || selectAllMutation.isPending) return;
     setApplicationId(id);
+    setRegistrationBrandId(null);
     setApplicationSearch(label);
     setApplication(value ?? null);
-    setShopsLoadRequested(false);
+    setShopsLoadRequested(operation === 'bind' && !!id && !!value);
     setShopPage(1);
     setPageDraft('1');
     setSelectedListShops(new Map());
@@ -410,8 +408,10 @@ export default function DidiStoreBindingsSection() {
   };
 
   const changeOperation = (value: Operation) => {
-    if (confirmOpen || mutation.isPending) return;
+    if (confirmOpen || mutation.isPending || readingFile || selectAllMutation.isPending) return;
     setOperation(value);
+    setShopsLoadRequested(value === 'bind' && !!applicationId && !!application);
+    setRegistrationBrandId(null);
     setShopPage(1);
     setPageDraft('1');
     setShopSearch('');
@@ -486,6 +486,8 @@ export default function DidiStoreBindingsSection() {
   const verifiedEnvironment = environment === 'test' || isProduction;
   const applicationMatches = authoritativeApplication?.id === applicationId
     && authoritativeApplication?.appId === application?.appId;
+  const brands = registrationBrands(operation, applicationId, authoritativeResponse);
+  const registrationBrand = brands?.find(brand => brand.id === registrationBrandId);
   const writesAllowed = operation === 'bind'
     ? authoritativeResponse?.guards?.canBind === true
     : authoritativeResponse?.guards?.canUnbind === true;
@@ -552,6 +554,7 @@ export default function DidiStoreBindingsSection() {
     authoritativeApplication?.appId,
     operation === 'unbind' ? selection.shops[0]?.shopId : undefined,
     batchFingerprint || undefined,
+    registrationBrand?.brandId,
   );
   const canReview = !!applicationId
     && !!application
@@ -559,7 +562,10 @@ export default function DidiStoreBindingsSection() {
     && applicationMatches
     && verifiedEnvironment
     && writesAllowed
+    && (!registering || (!!registrationBrand && selectedListShops.size === 0))
     && fingerprintReady
+    && !readingFile
+    && !selectAllMutation.isPending
     && !shopsQuery.isFetching
     && selection.shops.length > 0
     && selection.shops.length <= maxShops
@@ -607,11 +613,12 @@ export default function DidiStoreBindingsSection() {
   const importShopFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file || confirmOpen || mutation.isPending) return;
+    if (!file || confirmOpen || mutation.isPending || readingFile) return;
     if (file.size > MAX_IMPORT_BYTES) {
       setImportMessage('Error: el archivo supera 6 MB. Divide o simplifica el archivo sin superar 7,000 tiendas.');
       return;
     }
+    setReadingFile(true);
     try {
       const contents = await file.text();
       if (!contents.trim()) {
@@ -628,6 +635,8 @@ export default function DidiStoreBindingsSection() {
       resetOutput();
     } catch {
       setImportMessage('Error: no se pudo leer el archivo seleccionado.');
+    } finally {
+      setReadingFile(false);
     }
   };
 
@@ -637,6 +646,7 @@ export default function DidiStoreBindingsSection() {
       idempotencyKey,
       applicationId,
       action: operation,
+      ...(registrationBrand ? { registrationBrandId: registrationBrand.id } : {}),
       shops: selection.shops.map(shop => ({
         shopId: shop.shopId,
         appShopId: shop.appShopId,
@@ -653,7 +663,9 @@ export default function DidiStoreBindingsSection() {
   };
 
   const loadFailedForReview = (action: DidiStoreBindingAction, shops: SelectedListShop[]) => {
+    if (confirmOpen || mutation.isPending || readingFile || selectAllMutation.isPending) return;
     setOperation(action);
+    setRegistrationBrandId(null);
     setSelectedListShops(new Map(shops.slice(0, MASSIVE_MAX_SHOPS).map(shop => [shopKey(shop), shop])));
     setManualInput('');
     setImportMessage('');
@@ -672,11 +684,18 @@ export default function DidiStoreBindingsSection() {
     ? new Set(selection.shops.map(shop => shop.sourcePage)).size
     : 0;
   const unbindListEstimateMinutes = Math.ceil((unbindRemotePages * 20) / 60);
+  const selectionLocked = confirmOpen || mutation.isPending || readingFile || selectAllMutation.isPending;
+  const changeRegistration = (brandId: string | null) => {
+    if (selectionLocked || selectedListShops.size > 0) return;
+    setRegistrationBrandId(brandId);
+    setSelectionNotice('');
+    resetOutput();
+  };
 
   return <section style={{ marginBottom: 22 }}>
     <DidiQuickUnbindSection />
     <details className="card" style={{ padding: 14, marginBottom: 14 }}>
-      <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Opciones avanzadas: Bind y Unbind por catálogo o archivo</summary>
+      <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Vincular tiendas (Bind) · Registro de tiendas nuevas y operaciones por lote</summary>
       <div style={{ paddingTop: 14 }}>
     <div className="card" style={{ padding: 18, marginBottom: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, alignItems: 'flex-start', flexWrap: 'wrap' }}>
@@ -692,15 +711,15 @@ export default function DidiStoreBindingsSection() {
           </p>
         </div>
         <div role="group" aria-label="Operación" style={{ display: 'flex', gap: 8 }}>
-          <button type="button" className={`btn ${operation === 'bind' ? 'btn-primary' : 'btn-ghost'}`} disabled={confirmOpen || mutation.isPending} onClick={() => changeOperation('bind')}>Bind</button>
-          <button type="button" className={`btn ${operation === 'unbind' ? 'btn-primary' : 'btn-ghost'}`} style={operation === 'unbind' ? { background: 'var(--red-text)', borderColor: 'var(--red-text)' } : { color: 'var(--red-text)' }} disabled={confirmOpen || mutation.isPending} onClick={() => changeOperation('unbind')}>Unbind</button>
+          <button type="button" className={`btn ${operation === 'bind' ? 'btn-primary' : 'btn-ghost'}`} disabled={selectionLocked} onClick={() => changeOperation('bind')}>Bind</button>
+          <button type="button" className={`btn ${operation === 'unbind' ? 'btn-primary' : 'btn-ghost'}`} style={operation === 'unbind' ? { background: 'var(--red-text)', borderColor: 'var(--red-text)' } : { color: 'var(--red-text)' }} disabled={selectionLocked} onClick={() => changeOperation('unbind')}>Unbind</button>
         </div>
       </div>
     </div>
 
     <div style={operationNoticeStyle(operation)}>
       {operation === 'bind'
-        ? `Bind usa el catálogo local de Guaro. Puedes seleccionar hasta ${MASSIVE_MAX_SHOPS.toLocaleString('es-MX')} coincidencias o importarlas; el backend las enviará a DiDi en lotes de ${BIND_PROVIDER_BATCH_SIZE}.`
+        ? 'Elige la aplicación y verifica el entorno. Para tiendas nuevas puedes registrar los IDs en Tequila y solicitar la vinculación a DiDi con una sola confirmación.'
         : 'Unbind admite hasta 7,000 tiendas y requiere la página remota exacta de cada una. El backend agrupa las tiendas por página, recorre las páginas de mayor a menor y ejecuta cada Unbind individualmente después de revalidarla.'}
     </div>
 
@@ -711,11 +730,11 @@ export default function DidiStoreBindingsSection() {
           value={applicationId}
           displayValue={applicationSearch}
           onChange={selectApplication}
-          disabled={confirmOpen || mutation.isPending}
+          disabled={selectionLocked}
           placeholder="Busca por nombre o App ID…"
           emptyMessage="No hay aplicaciones que coincidan."
         />
-        <p className="form-hint">El backend exige un entorno persistido y decide las capacidades. TEST además debe coincidir con la allowlist exacta; sin entorno queda bloqueada.</p>
+        <p className="form-hint">Tequila verifica el entorno y tus permisos antes de habilitar los cambios.</p>
       </div>
       {application && <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
         <span className="badge" style={isProduction ? { color: 'var(--red-text)' } : { color: 'var(--amber-text)' }}>{authoritativeApplication?.environment?.toUpperCase() ?? 'ENTORNO SIN VERIFICAR'}</span>
@@ -743,6 +762,50 @@ export default function DidiStoreBindingsSection() {
         PRODUCCIÓN: cualquier cambio puede afectar menú, stock y pedidos reales. Verifica app_id y tiendas antes de continuar.
       </div>}
 
+      {shopsLoadRequested && shopsQuery.isFetching && <p className="text-muted" style={{ padding: 12 }}>{operation === 'bind' ? 'Consultando catálogo local…' : 'Consultando página remota en DiDi…'}</p>}
+      {shopsLoadRequested && shopsQuery.isError && <div className="error-banner">
+        {apiError(shopsQuery.error, 'No se pudo cargar el listado de tiendas.')}
+        <div style={{ marginTop: 8 }}><button type="button" className="btn btn-ghost btn-sm" disabled={selectionLocked} onClick={() => void shopsQuery.refetch()}>Reintentar carga</button></div>
+      </div>}
+
+      {(brands || registering) && <div style={{ marginBottom: registering ? 0 : 16 }}>
+        <div role="group" aria-label="Tipo de vinculación" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button type="button" className={`btn ${registering ? 'btn-ghost' : 'btn-primary'}`} aria-pressed={!registering}
+            disabled={selectionLocked} onClick={() => changeRegistration(null)}>Tiendas del catálogo</button>
+          <button type="button" className={`btn ${registering ? 'btn-primary' : 'btn-ghost'}`} aria-pressed={registering}
+            disabled={selectionLocked || !applicationMatches || !brands?.length || selectedListShops.size > 0}
+            onClick={() => changeRegistration('')}>Registrar y vincular</button>
+        </div>
+        {brands?.length === 0 && <p className="form-hint">Antes de registrar tiendas, vincula una marca activa a esta aplicación.</p>}
+        {!!brands?.length && selectedListShops.size > 0 && <p className="form-hint">Para registrar tiendas nuevas, primero quita las tiendas seleccionadas del catálogo.</p>}
+        {registering && <div style={{ marginTop: 16 }}>
+          <div className="form-group" style={{ maxWidth: 560 }}>
+            <div className="form-label">Marca de las tiendas *</div>
+            <SearchableSelect
+              ariaLabel="Marca de las tiendas"
+              value={registrationBrandId ?? ''}
+              options={(brands ?? []).map(brand => ({
+                value: brand.id, label: brand.brandName, description: `Brand ID ${brand.brandId}`,
+              }))}
+              onChange={changeRegistration}
+              disabled={selectionLocked || !applicationMatches || !brands?.length}
+              placeholder="Elige una marca de esta aplicación"
+              searchPlaceholder="Busca por nombre o Brand ID"
+              clearLabel="Quitar marca"
+              moreResultsLabel="Hay {count} marcas más. Escribe para filtrar."
+            />
+          </div>
+          {registrationBrandId && !registrationBrand && authoritativeResponse && <div className="error-banner">
+            La marca seleccionada ya no está disponible. Elige otra antes de continuar.
+          </div>}
+          <p className="form-hint" style={{ lineHeight: 1.5 }}>
+            Pega o importa las tiendas de una sola marca. Tequila registra las nuevas y conserva las existentes que coincidan.
+            Si una tienda está eliminada, pertenece a otra marca o sus IDs entran en conflicto, se bloquea el lote.
+          </p>
+        </div>}
+      </div>}
+
+      {!registering && <>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'end', flexWrap: 'wrap', marginBottom: 10 }}>
         <div className="form-group" style={{ marginBottom: 0, minWidth: 260, flex: '1 1 340px' }}>
           <label className="form-label">{operation === 'bind' ? 'Buscar en todo el catálogo local' : 'Filtrar la página remota actual'}</label>
@@ -761,7 +824,7 @@ export default function DidiStoreBindingsSection() {
             }}
           />
           <p className="form-hint">{operation === 'bind'
-            ? 'La búsqueda se ejecuta en Guaro sobre todas las tiendas de la aplicación; no recorre páginas de DiDi.'
+            ? 'La búsqueda incluye todas las tiendas registradas en Tequila para esta aplicación.'
             : 'DiDi no ofrece filtro por tienda y limita cada página a 100. Filtra la página/cache ya visitada o salta directamente a otra; tu selección permanece fijada.'}</p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -785,14 +848,9 @@ export default function DidiStoreBindingsSection() {
         <button type="button" className="btn btn-ghost btn-sm" disabled={shopsQuery.isFetching || confirmOpen || mutation.isPending} onClick={() => void shopsQuery.refetch()}>Actualizar página</button>
       </div>}
       {operation === 'bind' && deferredShopSearch !== shopSearch.trim() && <p className="text-muted" style={{ padding: '5px 0' }}>Preparando búsqueda…</p>}
-      {shopsLoadRequested && shopsQuery.isFetching && <p className="text-muted" style={{ padding: 12 }}>{operation === 'bind' ? 'Consultando catálogo local…' : 'Consultando página remota en DiDi…'}</p>}
-      {shopsLoadRequested && shopsQuery.isError && <div className="error-banner">
-        {apiError(shopsQuery.error, 'No se pudo cargar el listado de tiendas.')}
-        <div style={{ marginTop: 8 }}><button type="button" className="btn btn-ghost btn-sm" disabled={confirmOpen || mutation.isPending} onClick={() => void shopsQuery.refetch()}>Reintentar carga explícita</button></div>
-      </div>}
       {!applicationId && <div className="empty-state"><p>Selecciona una aplicación TEST o de producción para consultar sus tiendas.</p></div>}
       {shopsLoadRequested && applicationId && !shopsQuery.isFetching && !shopsQuery.isError && availableShops.length === 0 && <div className="empty-state"><p>{operation === 'bind'
-        ? shopSearch.trim() ? 'No hay tiendas locales que coincidan. Ajusta la búsqueda o importa el lote abajo.' : 'La aplicación no tiene tiendas locales. Puedes importar el lote abajo.'
+        ? shopSearch.trim() ? 'No hay tiendas con esos datos. Revisa la búsqueda.' : 'Esta aplicación aún no tiene tiendas en el catálogo de Tequila.'
         : shopSearch.trim() ? 'No hay coincidencias en esta página remota. Conserva el filtro y salta a otra página.' : 'DiDi no devolvió tiendas vinculadas en esta página.'}</p></div>}
       {visibleShops.length > 0 && <div className="table-wrap" style={{ maxHeight: 340, overflowY: 'auto' }}>
         <table>
@@ -806,7 +864,7 @@ export default function DidiStoreBindingsSection() {
               <td className="td-mono">{shop.shopId}</td>
               <td className="td-mono">{shop.appShopId}</td>
               <td>{operation === 'bind'
-                ? <span className="badge" style={shop.mappingConflict ? { color: 'var(--red-text)' } : undefined}>{shop.mappingConflict ? 'Mapping duplicado' : 'Guaro local'}</span>
+                ? <span className="badge" style={shop.mappingConflict ? { color: 'var(--red-text)' } : undefined}>{shop.mappingConflict ? 'ID duplicado' : 'Tequila'}</span>
                 : <span className={`status ${bindingState(shop) === 'bound' ? 's-done' : bindingState(shop) === 'unbound' ? 's-pending' : 's-blocked'}`}>{bindingLabel(shop)}</span>}</td>
             </tr>;
           })}</tbody>
@@ -848,14 +906,15 @@ export default function DidiStoreBindingsSection() {
         </div>
       </div>}
       {selectionNotice && <div className="error-banner" style={{ marginTop: 10 }}>{selectionNotice}</div>}
+      </>}
     </div>
 
     <div className="card" style={{ padding: 18, marginBottom: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap', marginBottom: 10 }}>
         <div>
-          <strong>Importar o pegar lote para {operation === 'bind' ? 'Bind' : 'Unbind'}</strong>
+          <strong>{registering ? 'Tiendas para registrar y vincular' : `Importar o pegar lote para ${operation === 'bind' ? 'Bind' : 'Unbind'}`}</strong>
           <p className="text-muted" style={{ marginTop: 4, fontSize: 12 }}>
-            CSV, TSV o TXT; usa <span className="td-mono">shop_id,app_shop_id{operation === 'unbind' ? ',remote_page_no' : ''}</span>. El encabezado es opcional.
+            CSV, TSV o TXT con <span className="td-mono">shop_id,app_shop_id{operation === 'unbind' ? ',remote_page_no' : ''}</span>. El encabezado es opcional.
           </p>
         </div>
         <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap' }}>
@@ -864,8 +923,12 @@ export default function DidiStoreBindingsSection() {
         </div>
       </div>
       {operation === 'unbind' && <div style={{ ...operationNoticeStyle('unbind'), marginBottom: 12 }}>
-        Cada fila importada de Unbind debe indicar la página donde fue observada en el listado remoto. Guaro la volverá a consultar antes de modificar la tienda; nunca adivina la página.
+        Cada fila debe indicar la página donde aparece la tienda en DiDi. Tequila verificará esa página antes de desvincularla.
       </div>}
+      {operation === 'bind' && !registering && <p className="form-hint" style={{ marginBottom: 12 }}>
+        En producción, esta opción solo admite tiendas registradas en el catálogo de la aplicación.
+        {!!brands?.length && ' Para dar de alta tiendas nuevas, selecciona «Registrar y vincular» arriba.'}
+      </p>}
       <div className="form-group" style={{ marginBottom: 8 }}>
         <label className="form-label" htmlFor="didi-binding-file">Importar archivo</label>
         <input
@@ -873,10 +936,10 @@ export default function DidiStoreBindingsSection() {
           className="form-input"
           type="file"
           accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
-          disabled={!shopsLoadRequested || shopsQuery.isError || confirmOpen || mutation.isPending}
+          disabled={!shopsLoadRequested || shopsQuery.isError || selectionLocked}
           onChange={event => void importShopFile(event)}
         />
-        <p className="form-hint">Máximo 6 MB y 7,000 tiendas. El archivo reemplaza el texto pegado, pero conserva las tiendas fijadas desde el listado.</p>
+        <p className="form-hint">Máximo 6 MB y 7,000 tiendas. El archivo reemplaza el texto pegado.{!registering && ' Se conservan las tiendas seleccionadas del listado.'}</p>
       </div>
       {importMessage && <div className={importMessage.startsWith('Error:') ? 'error-banner' : 'text-muted'} style={{ marginBottom: 9, fontSize: 12 }}>{importMessage}</div>}
       <div className="form-group" style={{ marginBottom: 8 }}>
@@ -887,7 +950,7 @@ export default function DidiStoreBindingsSection() {
           rows={8}
           maxLength={MAX_IMPORT_CHARS}
           value={manualInput}
-          disabled={!shopsLoadRequested || shopsQuery.isError || confirmOpen || mutation.isPending}
+          disabled={!shopsLoadRequested || shopsQuery.isError || selectionLocked}
           placeholder={operation === 'bind'
             ? 'shop_id,app_shop_id\n5764012345678901234,SUCURSAL-001\n5764012345678901235,SUCURSAL-002'
             : 'shop_id,app_shop_id,remote_page_no\n5764012345678901234,SUCURSAL-001,3\n5764012345678901235,SUCURSAL-002,8'}
@@ -898,7 +961,7 @@ export default function DidiStoreBindingsSection() {
             resetOutput();
           }}
         />
-        <p className="form-hint">Se eliminan duplicados exactos. IDs repetidos con mapeos distintos, páginas inválidas y conflictos del catálogo se bloquean antes de confirmar.</p>
+        <p className="form-hint">Usa formato de texto para conservar todos los dígitos. Se omiten las filas idénticas. Tequila valida el catálogo al confirmar el lote.</p>
       </div>
       {canonicalProductionBatch && !batchFingerprint && !fingerprintError && <p className="text-muted" style={{ fontSize: 12 }}>Calculando fingerprint SHA-256 del lote de producción…</p>}
       {batchFingerprint && <p className="text-muted td-mono" style={{ fontSize: 12 }}>Fingerprint del lote: {batchFingerprint}</p>}
@@ -930,13 +993,17 @@ export default function DidiStoreBindingsSection() {
       onLoadFailed={loadFailedForReview}
     />
 
-    {confirmOpen && <Modal title={`${isProduction ? 'PRODUCCIÓN · ' : ''}${operation === 'bind' ? 'Confirmar Bind masivo' : 'Confirmar Unbind masivo'}`} onClose={() => { if (!mutation.isPending) setConfirmOpen(false); }} footer={<>
+    {confirmOpen && <Modal title={`${isProduction ? 'PRODUCCIÓN · ' : ''}${registering ? 'Registrar y vincular' : operation === 'bind' ? 'Confirmar Bind masivo' : 'Confirmar Unbind masivo'}`} onClose={() => { if (!mutation.isPending) setConfirmOpen(false); }} footer={<>
       <button className="btn btn-ghost" disabled={mutation.isPending} onClick={() => setConfirmOpen(false)}>Cancelar</button>
       <button className="btn btn-primary" style={operation === 'unbind' || isProduction ? { background: 'var(--red-text)', borderColor: 'var(--red-text)' } : undefined} disabled={!canExecute || !canReview} onClick={execute}>
-        {mutation.isPending ? 'Creando operación…' : mutation.isError ? 'Reenviar de forma segura' : 'Crear operación masiva'}
+        {mutation.isPending ? 'Creando operación…' : mutation.isError ? 'Reenviar de forma segura' : registering ? 'Registrar y vincular' : 'Crear operación masiva'}
       </button>
     </>}>
       <div style={operationNoticeStyle(operation)}>
+        {registrationBrand && <div style={{ marginBottom: 8 }}>
+          <strong>{registrationBrand.brandName} · Brand ID {registrationBrand.brandId}</strong>
+          <p style={{ marginTop: 5 }}>Las tiendas nuevas pasan de «Lead» a «Integrada» cuando DiDi confirma la vinculación. Si DiDi rechaza el envío o falta la confirmación, quedan como «Lead». Consulta el resultado de cada tienda en el historial.</p>
+        </div>}
         {operation === 'bind'
           ? `Se pondrán en cola ${selection.shops.length.toLocaleString('es-MX')} tienda(s) en ${application?.appName}, divididas en ${Math.ceil(selection.shops.length / BIND_PROVIDER_BATCH_SIZE).toLocaleString('es-MX')} lote(s) internos. Los resultados pueden ser parciales.`
           : `Se pondrán en cola ${selection.shops.length.toLocaleString('es-MX')} Unbind individual(es) de ${application?.appName}, agrupados en ${unbindRemotePages.toLocaleString('es-MX')} página(s) y procesados de mayor a menor. Esta acción puede interrumpir su operación en DiDi.`}

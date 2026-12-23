@@ -11,7 +11,7 @@ import {
 import { Job } from 'bullmq';
 import { PrismaService } from '../prisma/prisma.service';
 import { COOLDOWN_BATCH_MS, COOLDOWN_SHOPLIST_MS, sleep } from '../queue/handlers/didi-food.util';
-import { DidiStoreBindingExecutionsService } from './didi-store-binding-executions.service';
+import { BindRegistration, DidiStoreBindingExecutionsService } from './didi-store-binding-executions.service';
 import { DidiStoreBindingsService } from './didi-store-bindings.service';
 import { DidiBindingResult, redactSensitiveText } from './didi-store-bindings.util';
 
@@ -116,7 +116,8 @@ export class DidiStoreBindingExecutionProcessor extends WorkerHost {
 
       try {
         if (execution.action === DidiStoreBindingAction.bind) {
-          await this.processBind(execution.id, execution.applicationId, environment, execution.applicationSnapshotFingerprint);
+          const registration = await this.executions.registrationForBind(execution.id, execution.applicationId);
+          await this.processBind(execution.id, execution.applicationId, environment, execution.applicationSnapshotFingerprint, registration);
         } else {
           await this.processUnbind(execution.id, execution.applicationId, environment, execution.applicationSnapshotFingerprint);
         }
@@ -177,6 +178,7 @@ export class DidiStoreBindingExecutionProcessor extends WorkerHost {
     applicationId: string,
     environment: 'test' | 'production',
     applicationSnapshotFingerprint: string,
+    registration?: BindRegistration,
   ) {
     let consecutiveFailedBatches = 0;
     while (true) {
@@ -216,6 +218,7 @@ export class DidiStoreBindingExecutionProcessor extends WorkerHost {
             });
             if (submitted.count !== ids.length) throw new Error('Could not persist the Bind submission boundary');
           },
+          registration,
         );
       } catch (error) {
         await this.markItems(ids, DidiStoreBindingItemStatus.processing, 'failed', (error as Error).message);
@@ -230,7 +233,7 @@ export class DidiStoreBindingExecutionProcessor extends WorkerHost {
         }
         continue;
       }
-      await this.persistResults(items, results);
+      await this.persistResults(items, results, registration);
       await this.finalizeDanglingBoundaries(ids);
       await this.executions.recalculate(executionId);
       if (results.some(result => /errno=10005/i.test(result.reason ?? ''))) {
@@ -471,16 +474,21 @@ export class DidiStoreBindingExecutionProcessor extends WorkerHost {
   }
 
   private async persistResults(
-    items: Array<{ id: string; shopId: string; appShopId: string }>,
+    items: Array<{ id: string; shopId: string; appShopId: string; ordinal: number }>,
     results: DidiBindingResult[],
+    registration?: BindRegistration,
   ) {
     const resultByPair = new Map(results.map(result => [`${result.shopId}\u0000${result.appShopId}`, result]));
     const now = new Date();
-    await this.prisma.$transaction(items.map(item => {
+    const confirmed: Array<{ shopId: string; appShopId: string }> = [];
+    const updates = items.map(item => {
       const result = resultByPair.get(`${item.shopId}\u0000${item.appShopId}`) ?? {
         status: 'unconfirmed' as const,
         reason: 'Provider omitted the item result. Verify the remote state before retrying.',
       };
+      if (result.status === 'success' && registration?.createdOrdinals.has(item.ordinal)) {
+        confirmed.push({ shopId: item.shopId, appShopId: item.appShopId });
+      }
       return this.prisma.didiStoreBindingExecutionItem.updateMany({
         where: { id: item.id, status: DidiStoreBindingItemStatus.submitting },
         data: {
@@ -493,7 +501,18 @@ export class DidiStoreBindingExecutionProcessor extends WorkerHost {
           finishedAt: now,
         },
       });
-    }));
+    });
+    // Only advance rows created by this execution and explicitly accepted by
+    // DiDi. Preserve existing stores, including their current online status.
+    await this.prisma.$transaction(registration && confirmed.length
+      ? [...updates, this.prisma.shop.updateMany({
+        where: {
+          status: 'lead', deletedAt: null, brandId: registration.id, OR: confirmed,
+          brand: { is: { deletedAt: null, brandId: registration.brandId, applicationId: registration.applicationId } },
+        },
+        data: { status: 'integrated' },
+      })]
+      : updates);
   }
 
   private async markItems(

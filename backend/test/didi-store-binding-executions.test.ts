@@ -13,12 +13,14 @@ import { validate } from 'class-validator';
 import { DidiStoreBindingCoordinator } from '../src/file-integrations/didi-store-binding-coordinator.service';
 import { DidiStoreBindingExecutionProcessor } from '../src/file-integrations/didi-store-binding-execution.processor';
 import { DidiStoreBindingExecutionsService } from '../src/file-integrations/didi-store-binding-executions.service';
+import { DidiStoreBindingsController } from '../src/file-integrations/didi-store-bindings.controller';
 import { CreateDidiStoreBindingExecutionDto } from '../src/file-integrations/dto/didi-store-binding.dto';
 import { exactConfirmation, fingerprintBindingBatch } from '../src/file-integrations/didi-store-bindings.util';
 
 const APPLICATION_ID = '11111111-1111-4111-8111-111111111111';
 const ACTOR_ID = '22222222-2222-4222-8222-222222222222';
 const IDEMPOTENCY_KEY = '33333333-3333-4333-8333-333333333333';
+const BRAND_ID = '44444444-4444-4444-8444-444444444444';
 const APP_ID = '5764607654490537999';
 const shop = (index: number, remotePageNo?: number) => ({
   shopId: `57${String(index).padStart(17, '0')}`,
@@ -56,6 +58,37 @@ test('mass DTO accepts 7000 exact mappings, rejects 7001, and fits the explicit 
     confirmation: 'VINCULAR 1 TIENDAS',
   });
   assert.ok((await validate(controlCharacter)).some(error => error.property === 'shops'));
+});
+
+test('optional registration requires a UUID, rejecting null, numbers and external IDs', async () => {
+  for (const registrationBrandId of [null, 123, APP_ID, '', BRAND_ID]) {
+    const dto = plainToInstance(CreateDidiStoreBindingExecutionDto, {
+      applicationId: APPLICATION_ID, idempotencyKey: IDEMPOTENCY_KEY, action: 'bind',
+      shops: [shop(1)], confirmation: 'VINCULAR 1 TIENDAS', registrationBrandId,
+    });
+    assert.equal((await validate(dto)).some(e => e.property === 'registrationBrandId'), registrationBrandId !== BRAND_ID);
+  }
+});
+
+test('registration requires both brand read and write access in addition to Bind', async () => {
+  for (const missing of ['brands.view', 'brands.update', '']) {
+    let calls = 0;
+    const controller = new DidiStoreBindingsController({
+      listLocalStores: (_dto: unknown, _roles: unknown, _execute: boolean, register: boolean) => ({ register }),
+    } as never, {
+      create: () => ++calls,
+    } as never, {
+      can: (_user: unknown, perms: string[]) => perms.some(p => p !== missing),
+    } as never);
+    const user = { id: ACTOR_ID, roles: [AccountRole.admin] } as never;
+    const catalog = await controller.localShops({ applicationId: APPLICATION_ID, pageNo: 1, pageSize: 1 }, user);
+    assert.deepEqual(catalog, { register: !missing });
+    const dto = { registrationBrandId: BRAND_ID } as CreateDidiStoreBindingExecutionDto;
+    if (missing) await assert.rejects(controller.createExecution(dto, user), /permisos/);
+    else await controller.createExecution(dto, user);
+    await controller.createExecution({} as CreateDidiStoreBindingExecutionDto, user);
+    assert.equal(calls, missing ? 1 : 2);
+  }
 });
 
 test('production mass Unbind uses a canonical batch fingerprint while one store keeps SHOP_ID compatibility', () => {
@@ -190,6 +223,7 @@ test('idempotency key returns the original execution and conflicts on a changed 
     shops: [shop(2)],
   });
   await assert.rejects(service.create(changed, ACTOR_ID, [AccountRole.admin]), ConflictException);
+  await assert.rejects(service.create({ ...dto, registrationBrandId: BRAND_ID }, ACTOR_ID, [AccountRole.admin]), ConflictException);
 });
 
 test('repeating cancellation after a timeout returns the durable cancelled execution', async () => {
