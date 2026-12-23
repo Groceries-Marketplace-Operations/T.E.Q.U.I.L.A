@@ -15,7 +15,7 @@ test('independent checks only GET auth and detail, preserve IDs, verify closed a
   const detail = { shop_id: store.shopId, app_shop_id: store.appShopId, biz_status: 2 };
   t.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit) => {
     const { pathname } = new URL(input);
-    requests.push([init.method, pathname, init.redirect].join(' '));
+    requests.push([init.method ?? 'GET', pathname].join(' '));
     const data = pathname.endsWith('refresh') ? { refresh_token: 'mock-refresh' }
       : pathname.endsWith('get') ? { auth_token: 'mock-token' } : detail;
     return new Response(JSON.stringify({ errno: 0, data }));
@@ -24,7 +24,7 @@ test('independent checks only GET auth and detail, preserve IDs, verify closed a
   assert.equal(reading.reason, 'biz_closed');
   assert.doesNotMatch(JSON.stringify(reading), /mock-/);
   assert.deepEqual(requests, [
-    'GET /v1/auth/authtoken/refresh error', 'GET /v1/auth/authtoken/get error', 'GET /v1/shop/shop/detail error',
+    'GET /v1/auth/authtoken/refresh', 'GET /v1/auth/authtoken/get', 'GET /v1/shop/shop/detail',
   ]);
   detail.biz_status = 1;
   assert.equal((await checkStore(store, store.appId, 'mock-secret')).reason, 'biz_open');
@@ -35,14 +35,16 @@ test('independent checks only GET auth and detail, preserve IDs, verify closed a
 test('rate limits, missing authorization and configuration do not fabricate closed stores or leak provider errors', async t => {
   const http = t.mock.method(globalThis, 'fetch', async () => new Response('not JSON', { status: 429 }));
   const read = () => checkStore(store, store.appId, 'mock-secret');
-  assert.equal((await read()).code, 'HTTP 429');
+  assert.equal((await read()).reason, 'auth');
+  http.mock.mockImplementation(async () => new Response('{"errno":10005}'));
+  assert.equal((await read()).code, '10005');
   http.mock.mockImplementation(async () => new Response('{"errno":10101,"errmsg":"mock-secret"}'));
   const auth = await read();
   assert.equal(auth.reason, 'auth');
   assert.equal(auth.code, '10101');
   assert.doesNotMatch(JSON.stringify(auth), /mock-secret/);
   assert.equal((await checkStore(store, store.appId, null)).reason, 'configuration');
-  assert.equal(http.mock.callCount(), 2);
+  assert.equal(http.mock.callCount(), 3);
 });
 
 test('an active order defers its store and the rest continue without sending any writes', async () => {

@@ -19,7 +19,7 @@ export async function checkStore(shop: MonitorShop, appId: string | null, secret
   if (!appId || !secret) return { key, at: Date.now(), reason: 'configuration' };
   let result: OpeningEvidence;
   try {
-    const token = await getAuthToken(appId, secret, shop.appShopId, AbortSignal.timeout(8000), { strictRead: true });
+    const token = await getAuthToken(appId, secret, shop.appShopId, AbortSignal.timeout(8000));
     result = token ? await verifyOpening(shop, token) : { outcome: 'unverified', reason: 'auth' };
   } catch (err) {
     result = openingFailure(err, 'auth');
@@ -118,7 +118,10 @@ export class StoreMonitorScheduler {
       lane.active++;
       lane.after = Date.now() + 215;
       const task = checkStore(shop, shop.appId, lane.secret).then(result => {
-        if (result.code === '10005' || result.code === 'HTTP 429') {
+        // The shared auth client may receive a non-JSON throttle page without an errno.
+        // Back off on ambiguous auth failures too, without labelling them as HTTP 429.
+        if (result.code === '10005' || result.code === 'HTTP 429'
+            || (result.reason === 'auth' && result.code !== '10101')) {
           lane.after = Date.now() + 3000;
           if (!retried.has(shop.id)) {
             retried.add(shop.id);
