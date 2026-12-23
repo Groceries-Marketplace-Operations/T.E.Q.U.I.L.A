@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { ConfigService } from '@nestjs/config';
 import { encrypt } from '../src/common/crypto.util';
-import { CompletionRateOrderService, parseLifecycle } from '../src/didi-order-webhooks/completion-rate-order.service';
+import { canAdvanceLifecycle, CompletionRateOrderService, parseLifecycle } from '../src/didi-order-webhooks/completion-rate-order.service';
 import { CompletionRateService } from '../src/integrations/completion-rate.service';
 import { classifyOrder, evaluateRate, monitoringWindow } from '../src/integrations/completion-rate.util';
 import { StoreCrService } from '../src/integrations/store-cr.service';
@@ -112,22 +112,18 @@ test('lifecycle parsing retains int64 identifiers and validates application, tim
   assert.throws(() => parseLifecycle({ ...event('orderCancel'), timestamp: 'NaN' }, appId));
 });
 
-test('duplicate and out-of-order deliveries keep one order and preserve terminal state', async () => {
-  let stored: any = null;
-  const tx = { $executeRaw: async () => 1, completionRateOrder: {
-    findUnique: async () => stored,
-    create: async ({ data }: any) => { stored = { ...data }; },
-    update: async ({ data }: any) => { stored = { ...stored, ...data }; },
-  } };
-  const service = new CompletionRateOrderService({ $transaction: (fn: any) => fn(tx) } as any, config);
-  await service.record('app', appId, event('deliveryStatus', 600));
-  await service.record('app', appId, event('orderNew', undefined, second - 300));
-  await service.record('app', appId, event('deliveryStatus', 130, second - 100));
-  await service.record('app', appId, event('deliveryStatus', 600));
-  assert.equal(stored.status, 600);
-  assert.equal(stored.createdTime.getTime(), (second - 600) * 1000);
-  assert.equal(stored.terminalTime.getTime(), second * 1000);
-  await assert.rejects(() => service.record('app', appId, { ...event('orderCancel'), app_shop_id: 'other-store' }));
+test('duplicates do not restart the open order clock and terminal events never regress to an open status', () => {
+  assert.equal(canAdvanceLifecycle(100, 100), false);
+  assert.equal(canAdvanceLifecycle(120, 120), false);
+  assert.equal(canAdvanceLifecycle(130, 100), false);
+  assert.equal(canAdvanceLifecycle(120, 130), true);
+  assert.equal(canAdvanceLifecycle(180, 120), true);
+  assert.equal(canAdvanceLifecycle(600, 100), false);
+  assert.equal(canAdvanceLifecycle(600, 130), false);
+  assert.equal(canAdvanceLifecycle(600, 600), true);
+  assert.equal(canAdvanceLifecycle(600, 170), false);
+  assert.equal(canAdvanceLifecycle(170, 922), true);
+  assert.equal(canAdvanceLifecycle(922, 170), false);
 });
 
 test('a generic cancellation is classified from DiDi detail immediately after the webhook is saved', async () => {
@@ -217,10 +213,11 @@ test('configuration requires an existing active application webhook and shared D
   const actor = { id: 'actor', email: 'editor@example.com' };
   const audits: any[] = [];
   const brandConfigChange = { create: async ({ data }: any) => audits.push(data) };
-  const brand: any = { application: null };
+  const brand: any = { id: 'brand', application: null, crAutoClosureEnabled: false };
+  const appConfigOption = { findUnique: async () => null, upsert: async () => ({}) };
   let writes = 0;
   const prisma: any = { brand: { findFirst: async () => brand, update: async () => { writes++; return dto; } } };
-  prisma.$transaction = (fn: any) => fn({ brandConfigChange, brand: prisma.brand, $executeRaw: async () => 1 });
+  prisma.$transaction = (fn: any) => fn({ brandConfigChange, appConfigOption, brand: prisma.brand, $executeRaw: async () => 1 });
   const service = new CompletionRateService(prisma, config);
   await assert.rejects(() => service.update('brand', dto, actor));
   brand.application = { orderWebhookCreatedAt: new Date(), orderWebhookTokenHash: 'hash', deletedAt: null, orderWebhookDisabledAt: new Date() };

@@ -363,8 +363,9 @@ test('closure configuration can be enabled with brand alerts off, but requires t
   const actor = { id: 'actor', email: 'editor@example.com' };
   const audits: any[] = [];
   const brandConfigChange = { create: async ({ data }: any) => audits.push(data) };
-  const brand: any = { crAutoClosureEnabled: false, application: { orderWebhookCreatedAt: NOW, orderWebhookTokenHash: 'hash' } };
-  const prisma: any = { brandConfigChange, brand: { findFirst: async () => ({ ...brand }), update: async ({ data }: any) => Object.assign(brand, data) }, $executeRaw: async () => 1 };
+  const brand: any = { id: 'brand', crAutoClosureEnabled: false, application: { orderWebhookCreatedAt: NOW, orderWebhookTokenHash: 'hash' } };
+  const appConfigOption = { findUnique: async () => null, upsert: async () => ({}) };
+  const prisma: any = { brandConfigChange, appConfigOption, brand: { findFirst: async () => ({ ...brand }), update: async ({ data }: any) => Object.assign(brand, data) }, $executeRaw: async () => 1 };
   prisma.$transaction = (fn: any) => fn(prisma);
   const dto = { crAlertsEnabled: false, crBaselineCancelRate: 10, crDeviationPoints: 15, crMinOrders: 10, crAutoClosureEnabled: true, crAutoClosureThreshold: 50, crAutoClosureMinOrders: 3 };
   await assert.rejects(() => new CompletionRateService(prisma, new ConfigService()).update('brand', dto, actor));

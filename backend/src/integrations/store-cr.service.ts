@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto';
 import { BAD_CANCELLATIONS } from '../didi-order-webhooks/order-status';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Cron } from '@nestjs/schedule';
+import { pools } from '../prisma/pool-control';
+import { getStallSettings } from './cr-stall-settings';
+import { recheckStall, stallCandidates, StallCandidate, stallEvidence, StallProof, verifyStall } from './cr-stall-closure';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { decrypt } from '../common/crypto.util';
@@ -55,6 +59,9 @@ function evaluateStore(orders: Order[], brand: ClosureRules) {
 @Injectable()
 export class StoreCrService {
   private readonly logger = new Logger(StoreCrService.name);
+  private checkingStalls = false;
+  private resumeAfter = '';
+  private readonly warnedAt = new Map<string, number>();
   constructor(private readonly prisma: PrismaService, private readonly config: ConfigService) {}
 
   destination() {
@@ -219,6 +226,96 @@ export class StoreCrService {
     return complete;
   }
 
+  // This trigger is independent of completed orders and cancellations, and
+  // never holds a connection while requesting auth or order details from DiDi.
+  @Cron('35 * * * * *')
+  async evaluateStalls(now = new Date()) {
+    if (this.checkingStalls || !this.destination() || !monitoringMinute(now) || pools.orders.pressured) return;
+    this.checkingStalls = true;
+    try {
+      const candidates = await stallCandidates(this.prisma, now);
+      const start = candidates.findIndex(c => c.shopId === this.resumeAfter) + 1;
+      const deadline = Date.now() + 50_000;
+      for (let i = 0; i < candidates.length; i++) {
+        if (Date.now() >= deadline || pools.orders.pressured || !monitoringMinute(new Date())) break;
+        const candidate = candidates[(start + i) % candidates.length];
+        this.resumeAfter = candidate.shopId;
+        try {
+          const app = await this.prisma.application.findFirst({ where: { id: candidate.applicationId, ...readyApplication } });
+          if (!app) continue;
+          const token = await getAuthToken(app.appId, decrypt(app.appSecret, this.config.getOrThrow('APP_SECRET_ENCRYPTION_KEY')),
+            candidate.appShopId, AbortSignal.timeout(12_000));
+          const proof = await verifyStall(token, candidate, candidate.appShopId, candidate.operationalStart);
+          if (!proof) continue;
+          const id = await this.requestStallClosure(candidate, proof);
+          if (id) await this.close(id, { proof, token });
+        } catch {
+          this.logger.warn(`Stalled-order check inconclusive for shop ${candidate.shopId}; will retry`);
+          await this.warnUnverified(candidate);
+        }
+      }
+    } catch {
+      this.logger.error('Stalled-order scan failed; normal CR monitoring remains independent');
+    } finally { this.checkingStalls = false; }
+  }
+
+  private async warnUnverified(candidate: StallCandidate) {
+    const url = this.destination();
+    const now = Date.now();
+    for (const [id, sent] of this.warnedAt) if (now - sent >= 3600_000) this.warnedAt.delete(id);
+    if (!url || this.warnedAt.has(candidate.shopId)) return;
+    this.warnedAt.set(candidate.shopId, now);
+    try {
+      const text = `⚠️ Verificación de pedidos sin avance pendiente\nTienda ${candidate.appShopId} · Shop ID ${candidate.stallShopId}\nNo se confirmó el estado de la revisión. Consultar DiDi. Tequila volverá a revisar la tienda.`;
+      const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }), signal: AbortSignal.timeout(5000), redirect: 'error' });
+      await response.body?.cancel();
+      if (!response.ok) throw new Error('Notification rejected');
+    } catch { this.logger.warn('Could not deliver stall check warning'); }
+  }
+
+  private async requestStallClosure(candidate: StallCandidate, proof: StallProof) {
+    const { shopId, brandId, applicationId, appShopId, operationalStart } = candidate;
+    return this.prisma.$transaction(async tx => {
+      await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(CAST(${brandId} AS text), 0))`;
+      const shop = await tx.shop.findFirst({ where: { id: shopId, brandId, appShopId, shopId: candidate.stallShopId, deletedAt: null,
+        brand: { crAutoClosureEnabled: true, deletedAt: null, applicationId, application: readyApplication } }, include: { brand: true } });
+      const time = new Date();
+      if (!shop || !this.destination() || !monitoringMinute(time)) return;
+      const day = operationalDay(shop.brand.country, time);
+      if (+day.start !== +operationalStart) return;
+      const previous = await tx.storeCrClosure.findUnique({ where: { shopId_operationalStart: { shopId, operationalStart } } });
+      if (previous && previous.status !== 'suppressed') return;
+      const evidence = await this.currentStall(tx, shop, proof, candidate);
+      if (!evidence) return;
+      const orders = await tx.completionRateOrder.findMany({ where: { applicationId, terminalTime: { gte: day.start, lt: time },
+        OR: [{ appShopId, OR: [{ didiShopId: null }, { didiShopId: shop.shopId }] }, { appShopId: null, didiShopId: shop.shopId }] } });
+      const { decision, snapshot, unknown } = evaluateStore(orders, shop.brand);
+      const orderIds = { ...snapshot.orderIds, ...evidence };
+      await tx.storeCrDecision.create({ data: { brandId, shopId, windowStart: day.start, windowEnd: time, ...snapshot,
+        unknown, completionRate: decision.cr, orderIds, reason: 'closure_requested' } });
+      // The existing closure column is NOT NULL. With no finished orders the
+      // decision stores null and the UI/notice show no calculated rate.
+      const data = { brandId, shopId, applicationId, appShopId, brandName: shop.brand.brandName,
+        shopName: shop.name ?? appShopId, operationalStart, blockedUntil: day.end, evaluatedAt: time,
+        completionRate: decision.cr ?? 0, ...snapshot, orderIds };
+      const saved = previous
+        ? await tx.storeCrClosure.update({ where: { id: previous.id }, data: { ...data, status: 'pending', attempts: 0,
+          error: null, notificationStatus: 'waiting', notificationAttempts: 0, notificationUpdatedAt: null, notifiedAt: null } })
+        : await tx.storeCrClosure.create({ data });
+      return saved.id;
+    }, { timeout: 15_000 });
+  }
+
+  private async currentStall(tx: Prisma.TransactionClient, shop: { shopId: string; brand: { id: string; crAutoClosureEnabled: boolean } },
+    proof: StallProof, scope: { applicationId: string; appShopId: string; operationalStart: Date }) {
+    const settings = await getStallSettings(tx, shop.brand);
+    if (!settings.crStallClosureEnabled || proof.evidence.stallShopId !== shop.shopId
+      || settings.crStallMinutes !== proof.evidence.stallMinutes || settings.crStallMinOrders !== proof.evidence.stallMinimum) return null;
+    return recheckStall(tx, proof, scope);
+  }
+
   async processPending(now = new Date()) {
     // A process may have died after the write reached DiDi. Keep unknown results
     // blocking Auto Open, and retry only the idempotent OFF request in this day.
@@ -245,7 +342,7 @@ export class StoreCrService {
     }
   }
 
-  async close(id: string) {
+  async close(id: string, prepared?: { proof: StallProof; token: string }) {
     const row = await this.prisma.storeCrClosure.findUnique({ where: { id } });
     if (!row || !['pending', 'failed', 'unknown'].includes(row.status) || row.attempts >= 3 || row.blockedUntil <= new Date()) return;
     const attempt = row.attempts + 1;
@@ -257,7 +354,10 @@ export class StoreCrService {
     try {
       const app = await this.prisma.application.findFirst({ where: { id: row.applicationId, ...readyApplication } });
       if (!app) throw new Error('Application unavailable');
-      const token = await getAuthToken(app.appId, decrypt(app.appSecret, this.config.getOrThrow('APP_SECRET_ENCRYPTION_KEY')), row.appShopId, AbortSignal.timeout(15_000));
+      const token = prepared?.token ?? await getAuthToken(app.appId, decrypt(app.appSecret, this.config.getOrThrow('APP_SECRET_ENCRYPTION_KEY')), row.appShopId, AbortSignal.timeout(15_000));
+      const stall = stallEvidence(row.orderIds);
+      // For crash recovery or a new attempt, never reuse a past status check.
+      const proof = stall && (prepared?.proof ?? await verifyStall(token, stall, row.appShopId, row.operationalStart));
       await this.prisma.$transaction(async tx => {
         const started = Date.now();
         await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
@@ -276,13 +376,16 @@ export class StoreCrService {
           terminalTime: { gte: row.operationalStart, lt: time },
           OR: [{ appShopId: row.appShopId, OR: [{ didiShopId: null }, { didiShopId: shop.shopId }] }, { appShopId: null, didiShopId: shop.shopId }] } });
         const { decision, snapshot } = evaluateStore(orders, shop.brand);
-        if (decision.reason !== 'closure_requested') {
-          await tx.storeCrClosure.update({ where: { id }, data: { status: priorUnknown ? 'unknown' : 'suppressed', error: `Revalidación: ${decision.reason}` } });
+        const evidence = proof && monitoringMinute(time) && await this.currentStall(tx, shop, proof, row);
+        if (decision.reason !== 'closure_requested' && !evidence) {
+          await tx.storeCrClosure.update({ where: { id }, data: { status: priorUnknown ? 'unknown' : 'suppressed',
+            error: stall ? 'La tienda ya no cumple la regla de pedidos sin avance' : `Revalidación: ${decision.reason}` } });
           return;
         }
         // Leave room for the bounded provider write and commit in the 25s lease.
         if (Date.now() - started > 10_000) throw new Error('Closing permit expired');
-        attempted = { ...snapshot, completionRate: decision.cr!, evaluatedAt: time };
+        attempted = { ...snapshot, completionRate: decision.cr ?? 0, evaluatedAt: time,
+          ...(evidence && { orderIds: { ...snapshot.orderIds, ...evidence } }) };
         const response = await fetch(`${DIDI_BASE}/v1/shop/shop/setStatus`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ auth_token: token, biz_status: 2, auto_switch: 2 }), signal: AbortSignal.timeout(8_000), redirect: 'error' });
         const body = parseJsonKeepingIds(await response.text());
@@ -320,8 +423,11 @@ export class StoreCrService {
       const title = row.status === 'closed' ? '🔴 Cierre automático confirmado' : row.status === 'unknown' ? '⚠️ Cierre automático sin confirmar' : '⚠️ Cierre automático fallido';
       const frontend = this.config.get<string>('FRONTEND_URL')?.replace(/\/$/, '');
       const streak = row.consecutiveLimit > 0 && (row.consecutiveCount ?? 0) >= row.consecutiveLimit;
-      const reason = streak ? `Cancelaciones consecutivas (${row.consecutiveCount}/${row.consecutiveLimit})` : 'CR bajo';
-      const text = `${title} — ${row.brandName}\nMotivo: ${reason}\n\n${row.shopName} (${row.appShopId})\nCR: ${row.completionRate.toFixed(2)}% · Umbral: ${row.threshold}%\nÓrdenes: ${row.completed + row.cancelled} · Completadas: ${row.completed} · Canceladas: ${row.cancelled}\nDía operativo desde: ${row.operationalStart.toISOString()}\nProtección de Auto Open hasta: ${row.blockedUntil.toISOString()}\n${row.error ?? ''}${frontend ? `\nHistorial: ${frontend}/integrations/completion-rate?brandId=${row.brandId}` : ''}`;
+      const stall = stallEvidence(row.orderIds);
+      const reason = stall ? `${stall.stalled.length} pedidos sin avance por más de ${stall.stallMinutes} min (mínimo ${stall.stallMinimum})\nIDs: ${stall.stalled.slice(0, 5).join(', ')}${stall.stalled.length > 5 ? '…' : ''}`
+        : streak ? `Cancelaciones consecutivas (${row.consecutiveCount}/${row.consecutiveLimit})` : 'CR bajo';
+      const rate = row.completed + row.cancelled ? row.completionRate.toFixed(2) + '%' : 'Sin pedidos finalizados';
+      const text = `${title} — ${row.brandName}\nMotivo: ${reason}\n\n${row.shopName} (${row.appShopId})\nCR: ${rate} · Umbral: ${row.threshold}%\nÓrdenes: ${row.completed + row.cancelled} · Completadas: ${row.completed} · Canceladas: ${row.cancelled}\nDía operativo desde: ${row.operationalStart.toISOString()}\nProtección de Auto Open hasta: ${row.blockedUntil.toISOString()}\n${row.error ?? ''}${frontend ? `\nHistorial: ${frontend}/integrations/completion-rate?brandId=${row.brandId}` : ''}`;
       try {
         const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(10_000), redirect: 'error' });
         if (!response.ok) throw new Error('D-Chat rejected');

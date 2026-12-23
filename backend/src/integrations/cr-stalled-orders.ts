@@ -41,7 +41,7 @@ export function stalledText(rows: StalledShop[], now: Date, minutes: number) {
     '⚠️ Pedidos sin avance registrado en Tequila',
     `Sin actualización por al menos ${minutes} min. Revisar en DiDi antes de intervenir.`,
     ...lines,
-    'Aviso preventivo. No hay cierre por esta señal. En Shopper la aceptación corresponde al shopper.',
+    'Aviso preventivo. No hay cierre por este aviso. El cierre por inactividad se verifica por separado según la regla de la marca e incluye Shopper.',
   ].join('\n\n');
 }
 
