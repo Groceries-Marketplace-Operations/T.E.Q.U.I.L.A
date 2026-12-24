@@ -6,6 +6,8 @@ import Paginator from '../components/ui/Paginator';
 import '../components/applications/order-webhook-logs.css';
 import OrderWebhookForwardingForm from '../components/applications/OrderWebhookForwardingForm';
 import OrderWebhookAcceptanceForm from '../components/applications/OrderWebhookAcceptanceForm';
+import { Link } from 'react-router-dom';
+import { useLang } from '../i18n';
 import { applicationsApi } from '../api';
 import { useAuth } from '../auth/AuthContext';
 import { useT } from '../i18n';
@@ -57,6 +59,7 @@ export default function ApplicationsPage() {
   const qc = useQueryClient();
   const { account } = useAuth();
   const t = useT();
+  const { lang } = useLang();
   const canCreateApp = hasPermission(account, 'applications.create');
   const canUpdateApp = hasPermission(account, 'applications.update');
   const canDeleteApp = hasPermission(account, 'applications.delete');
@@ -474,6 +477,9 @@ export default function ApplicationsPage() {
                 <div>
                   <div style={{ fontWeight: 700 }}>{t('pages.applications.orderWebhookStatus')}</div>
                   <p className="form-hint">{t('pages.applications.orderWebhookStatusHint')}</p>
+                  <Link className="btn btn-ghost btn-sm" to={'/applications/webhook-logs?applicationId=' + encodeURIComponent(webhookApp.id)}>
+                    {lang === 'es' ? 'Ver valor de órdenes confirmadas' : lang === 'zh-CN' ? '查看已确认订单金额' : 'View confirmed order value'} →
+                  </Link>
                 </div>
                 <span className={`status ${webhookQuery.data.enabled ? 's-done' : 's-cancelled'}`}>
                   {webhookQuery.data.enabled

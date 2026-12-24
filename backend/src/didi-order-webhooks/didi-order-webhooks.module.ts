@@ -1,5 +1,7 @@
 import { OrderPrismaService, PrismaService } from '../prisma/prisma.service';
 import { Module } from '@nestjs/common';
+import { CckAttemptController } from './cck-attempt.controller';
+import { CckAttemptService } from './cck-attempt.service';
 import { CompletionRateOrderService } from './completion-rate-order.service';
 import { BullModule } from '@nestjs/bullmq';
 import { DidiOrderWebhooksController } from './didi-order-webhooks.controller';
@@ -22,12 +24,14 @@ import {
   controllers: [
     DidiOrderWebhooksController,
     DidiOrderWebhookEventsController,
+    CckAttemptController,
     CentralDidiOrderWebhookEventsController,
   ],
   providers: [
     { provide: PrismaService, useExisting: OrderPrismaService },
     CompletionRateOrderService,
     DidiOrderWebhooksService,
+    CckAttemptService,
     DidiOrderWebhookEventsService,
     DidiOrderForwardingService,
     DidiOrderForwardingProcessor,

@@ -245,7 +245,7 @@ export const zhCNOperations: Record<string, string> = {
   'pages.applications.orderWebhookLogsRefresh': '刷新',
   'pages.applications.orderWebhookLogsSummary': 'Webhook 结果摘要',
   'pages.applications.orderWebhookLogsTotal': '总计',
-  'pages.applications.orderWebhookLogsAccepted': '已接受',
+  'pages.applications.orderWebhookLogsAccepted': '已接受事件',
   'pages.applications.orderWebhookLogsDeduplicated': '重复项',
   'pages.applications.orderWebhookLogsRejected': '已拒绝',
   'pages.applications.orderWebhookLogsFailed': '失败',

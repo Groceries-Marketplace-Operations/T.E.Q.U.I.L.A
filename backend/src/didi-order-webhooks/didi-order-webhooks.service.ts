@@ -3,6 +3,7 @@ import {
   BadRequestException,
   HttpException,
   HttpStatus,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
@@ -18,7 +19,7 @@ import {
 import { createHash } from 'crypto';
 import { decrypt } from '../common/crypto.util';
 import { retryRead } from '../prisma/pool-control';
-import { PrismaService } from '../prisma/prisma.service';
+import { API_DATABASE, PrismaService } from '../prisma/prisma.service';
 import { DidiStoreBindingCoordinator } from '../file-integrations/didi-store-binding-coordinator.service';
 import {
   calculateDidiOrderFinancialSnapshot,
@@ -33,6 +34,8 @@ import {
 } from '../queue/handlers/didi-food.util';
 import { DidiOrderForwardingService, EnqueueDidiOrderForwardingInput } from './didi-order-forwarding.service';
 import { CompletionRateOrderService } from './completion-rate-order.service';
+import { CCK_APPLICATION_ID, cckOrderEvent } from './cck-scope';
+import { forgetCckOrder } from './cck-retention';
 
 export const DIDI_ORDER_WEBHOOK_MAX_BODY_BYTES = 1024 * 1024;
 export const DIDI_ORDER_WEBHOOK_SECOND_ACCEPTANCE_DELAY_MS = 10_000;
@@ -276,6 +279,7 @@ export class DidiOrderWebhooksService {
     @Optional() shopListCoordinator?: DidiStoreBindingCoordinator,
     @Optional() private readonly orderForwarding?: DidiOrderForwardingService,
     @Optional() private readonly completionOrders?: CompletionRateOrderService,
+    @Inject(API_DATABASE) private readonly auditDb: PrismaService = prisma,
   ) {
     this.encryptionKey = config.getOrThrow('APP_SECRET_ENCRYPTION_KEY');
     this.shopListCoordinator = shopListCoordinator ?? new DidiStoreBindingCoordinator();
@@ -322,6 +326,24 @@ export class DidiOrderWebhooksService {
       const copy = await this.forwardCopy({
         applicationId: application.id, rawBody, ...forwardingMetadata(webhookRoot),
       });
+      // The store's acknowledgement can arrive before or after cancellation.
+      // Observe the inbound event even when the forwarding target is disabled.
+      if (application.id === CCK_APPLICATION_ID
+        && (webhookRoot.type === 'orderConfirm' || webhookRoot.type === 'deliveryStatus')) {
+        const event = cckOrderEvent(rawBody);
+        if (event?.kind === 'confirmed') {
+          try {
+            await forgetCckOrder(this.auditDb, event.orderId);
+          } catch {
+            // Retry only the idempotent audit operation. Never replay a POST
+            // or hold up confirmation processing to wait for a free connection.
+            setTimeout(() => {
+              void forgetCckOrder(this.auditDb, event.orderId)
+                .catch(() => this.logger.warn('CCK confirmation cleanup unavailable after retry'));
+            }, 500).unref();
+          }
+        }
+      }
       if (webhookRoot.type !== 'deliveryStatus' && webhookRoot.type !== 'orderCancel') {
         if (copy === 'disabled') throw new BadRequestException('Unsupported order event type');
         if (copy === 'failed') throw new BadGatewayException('Order webhook forwarding could not be persisted');

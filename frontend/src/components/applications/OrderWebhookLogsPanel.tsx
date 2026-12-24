@@ -16,6 +16,7 @@ import Paginator from '../ui/Paginator';
 const LIMIT = 20;
 
 interface Props {
+  initialApplicationId?: string;
   applications: Application[];
   applicationsLoading?: boolean;
   active?: boolean;
@@ -82,11 +83,11 @@ function apiMessage(error: unknown, fallback: string) {
   return Array.isArray(message) ? message.join(', ') : (message ?? fallback);
 }
 
-export default function OrderWebhookLogsPanel({ applications, applicationsLoading = false, active = true }: Props) {
+export default function OrderWebhookLogsPanel({ applications, applicationsLoading = false, active = true, initialApplicationId = '' }: Props) {
   const t = useT();
   const { lang } = useLang();
-  const [draft, setDraft] = useState<EventFilters>(EMPTY_FILTERS);
-  const [filters, setFilters] = useState<EventFilters>(EMPTY_FILTERS);
+  const [draft, setDraft] = useState<EventFilters>({ ...EMPTY_FILTERS, applicationId: initialApplicationId });
+  const [filters, setFilters] = useState<EventFilters>({ ...EMPTY_FILTERS, applicationId: initialApplicationId });
   const [page, setPage] = useState(1);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [filterError, setFilterError] = useState('');
@@ -544,7 +545,14 @@ export default function OrderWebhookLogsPanel({ applications, applicationsLoadin
                 </td>
                 <td><span className="order-webhook-stage">{resolutionSourceLabel(event.shopResolutionSource)}</span></td>
                 <td className="order-webhook-financial-cell">
-                  <strong>{event.orderCurrency ? formatMoney(event.realPayPrice, event.orderCurrency) : '—'}</strong>
+                  <strong>{event.orderCurrency ? formatMoney(event.orderPrice, event.orderCurrency) : '—'}</strong>
+                  {event.orderPrice !== null && <span className="order-webhook-cell-note">order_price</span>}
+                  {event.orderCurrency && event.realPrice !== null && (
+                    <span className="order-webhook-cell-note">real_price · {formatMoney(event.realPrice, event.orderCurrency)}</span>
+                  )}
+                  {event.orderCurrency && event.realPayPrice !== null && (
+                    <span className="order-webhook-cell-note">real_pay_price · {formatMoney(event.realPayPrice, event.orderCurrency)}</span>
+                  )}
                   {event.profitRecognized && event.profitMxn !== null ? (
                     <span className="order-webhook-cell-note is-success">
                       {t('pages.applications.orderWebhookLogsProfit')}: {formatMoney(event.profitMxn, 'MXN')} · {formatMoney(event.profitUsd, 'USD')}

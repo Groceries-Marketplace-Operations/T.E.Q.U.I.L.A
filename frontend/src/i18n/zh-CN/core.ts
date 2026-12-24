@@ -70,7 +70,7 @@ export const zhCNCore: Record<string, string> = {
   'nav.bpo': '运营支持',
   'nav.myQueue': '工作队列',
   'nav.applications': '应用',
-  'nav.orderWebhookLogs': '订单 Webhook 日志',
+  'nav.orderWebhookLogs': '订单 Webhook',
   'nav.admin': '管理',
   'nav.bpoTeam': '运营支持团队',
   'nav.sections': '分区',
