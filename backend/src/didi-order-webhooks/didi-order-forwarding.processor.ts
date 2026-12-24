@@ -1,18 +1,19 @@
 import { normalizeForwardingSettings } from './didi-order-forwarding-settings.util';
 import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Job } from 'bullmq';
 import * as http from 'http';
 import * as https from 'https';
 import { isIP } from 'net';
 import { decrypt } from '../common/crypto.util';
-import { PrismaService } from '../prisma/prisma.service';
+import { API_DATABASE, PrismaService } from '../prisma/prisma.service';
 import {
   ForwardingUrlError,
   resolveForwardingAddress,
   validateForwardingUrl,
 } from './didi-order-forwarding-url.util';
+import { CckResponseCapture, collectCckResponse, sendWithCckCapture } from './cck-attempt-capture';
 import { DIDI_ORDER_FORWARDING_QUEUE } from './didi-order-forwarding.service';
 
 interface ForwardingJobData {
@@ -40,6 +41,7 @@ export class DidiOrderForwardingProcessor extends WorkerHost {
   constructor(
     private readonly prisma: PrismaService,
     config: ConfigService,
+    @Inject(API_DATABASE) private readonly auditDb: PrismaService = prisma,
   ) {
     super();
     this.encryptionKey = config.getOrThrow('APP_SECRET_ENCRYPTION_KEY');
@@ -52,6 +54,7 @@ export class DidiOrderForwardingProcessor extends WorkerHost {
       select: {
         id: true,
         status: true,
+        orderId: true,
         eventType: true,
         targetRevision: true,
         urlEncrypted: true,
@@ -62,6 +65,7 @@ export class DidiOrderForwardingProcessor extends WorkerHost {
         errorMessage: true,
         target: {
           select: {
+            applicationId: true,
             enabled: true,
             timeoutSeconds: true,
             retryOnNoResponse: true,
@@ -144,9 +148,13 @@ export class DidiOrderForwardingProcessor extends WorkerHost {
         throw new ForwardingAttemptError(message, retryable);
       }
 
-      const status = await this.send(
-        parsedUrl, resolved, rawBody, delivery.id, settings.timeoutSeconds * 1000, delivery.eventType,
-      );
+      const status = await sendWithCckCapture(this.auditDb, this.encryptionKey, {
+        applicationId: delivery.target.applicationId,
+        deliveryId: delivery.id, attempt, orderId: delivery.orderId || null,
+        hostname: delivery.hostname, eventType: delivery.eventType,
+      }, rawBody, capture => this.send(
+        parsedUrl, resolved, rawBody, delivery.id, settings.timeoutSeconds * 1000, delivery.eventType, capture,
+      ));
       if (status >= 200 && status < 300) {
         await this.prisma.didiOrderWebhookForwardDelivery.update({
           where: { id: delivery.id },
@@ -207,8 +215,10 @@ export class DidiOrderForwardingProcessor extends WorkerHost {
     deliveryId: string,
     timeoutMs: number,
     eventType: string,
+    capture?: CckResponseCapture,
   ) {
     return new Promise<number>((resolve, reject) => {
+      const deadline = Date.now() + timeoutMs;
       const client = url.protocol === 'https:' ? https : http;
       const certificateHostname = url.hostname.replace(/^\[|\]$/g, '');
       let settled = false;
@@ -238,11 +248,23 @@ export class DidiOrderForwardingProcessor extends WorkerHost {
         },
       }, response => {
         const status = response.statusCode ?? 0;
-        // The response body is irrelevant. Close immediately after receiving
-        // the status so a peer cannot retain sockets by never finishing it.
         finish(() => {
-          response.destroy();
-          resolve(status);
+          if (!capture) {
+            response.destroy();
+            resolve(status);
+            return;
+          }
+          // Receiving headers fixes the forwarding outcome, even if the body
+          // fails later. The capture has its own bounded body-read deadline.
+          void collectCckResponse(response, capture, deadline - Date.now()).then(
+            () => resolve(status),
+            () => {
+              capture.truncated = true;
+              capture.issue = 'Forwarding response body was incomplete';
+              response.destroy();
+              resolve(status);
+            },
+          );
         });
       });
       const timer = setTimeout(() => {

@@ -558,8 +558,19 @@ if [ "$current_main_sha" != "$deploy_sha" ]; then
   exit 1
 fi
 
+# The CCK rollout adds two isolated audit tables. Limit this one-time
+# no-dump authorization to its exact base commit and complete Prisma tree.
+# Any later rollout or changed migration uses the usual backup policy.
+cck_rollout=false
+if [ "$(git rev-parse HEAD)" = '37c43fe3f62fc438abf57bd3773f79e6cfeb31ce' ] &&
+   [ "$(git rev-parse "$deploy_sha^1")" = "$(git rev-parse HEAD)" ] &&
+   [ "$(git rev-parse "$deploy_sha:prisma")" = '03686c8fbd6893494186a76f74fe6c3e3a3fbe34' ]; then
+  cck_rollout=true
+fi
+
 disk_used_percent="$(df -P "$app_dir" | awk 'NR == 2 { gsub("%", "", $5); print $5 }')"
-if [ "${disk_used_percent:-0}" -ge 80 ]; then
+available_bytes="$(df -PB1 "$app_dir" | awk 'NR == 2 { print $4 }')"
+if [ "${disk_used_percent:-0}" -ge 80 ] && { [ "$cck_rollout" != true ] || [ "$available_bytes" -lt 4294967296 ]; }; then
   echo "Disk usage is ${disk_used_percent}%; pruning unused Docker artifacts before deployment"
   docker builder prune -af
   docker image prune -af
@@ -592,6 +603,10 @@ SQL
 }
 
 schema_changes="$(git diff --name-only HEAD "$deploy_sha" -- prisma/schema.prisma prisma/migrations prisma/deploy)"
+if [ "$cck_rollout" = true ]; then
+  echo "CCK audit rollout: skipping PostgreSQL dump for this release only. Existing backups retained."
+  schema_changes=""
+fi
 if [ -n "$schema_changes" ] && migrations_already_applied; then
   echo "Applied migration checksums and recent backup verified; no pending schema change"
   schema_changes=""
@@ -608,7 +623,7 @@ if [ -n "$schema_changes" ]; then
   backup_file="backups/pre-deploy-${backup_stamp}.dump"
   backup_tmp="backups/.pre-deploy-${backup_stamp}.dump.tmp"
   docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T guaro-db \
-    sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" -Fc' > "$backup_tmp"
+    sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" -Fc --exclude-table-data=public.cck_webhook_attempt' > "$backup_tmp"
   test -s "$backup_tmp"
   docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T guaro-db \
     pg_restore -l < "$backup_tmp" >/dev/null

@@ -14,6 +14,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { CentralOrderWebhookEventsQueryDto } from './dto/central-order-webhook-events-query.dto';
 import { DidiOrderWebhookEventsService } from './didi-order-webhook-events.service';
+import { ConfirmedOrderValueQueryDto } from './dto/confirmed-order-value-query.dto';
 
 @Controller('order-webhook/events')
 @Permissions('applications.update')
@@ -26,6 +27,12 @@ export class CentralDidiOrderWebhookEventsController {
   @Header('Cache-Control', 'no-store')
   findAll(@Query() query: CentralOrderWebhookEventsQueryDto) {
     return this.events.findAllGlobal(query);
+  }
+
+  @Get('confirmed-value')
+  @Header('Cache-Control', 'no-store')
+  confirmedValue(@Query() query: ConfirmedOrderValueQueryDto) {
+    return this.events.confirmedValue(query);
   }
 
   @Get(':requestId')

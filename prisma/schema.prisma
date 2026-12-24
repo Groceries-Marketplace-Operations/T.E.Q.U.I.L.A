@@ -1365,6 +1365,39 @@ model DidiOrderWebhookForwardTarget {
   @@map("didi_order_webhook_forward_target")
 }
 
+// Separate from short-lived request logs and the disposable delivery queue payload.
+// Recovery may repeat the same attempt number, so each actual POST has its own id.
+model CckWebhookAttempt {
+  id                  String   @id @default(uuid()) @db.Uuid
+  deliveryId          String   @map("delivery_id") @db.Uuid
+  attempt             Int
+  orderId             String?  @map("order_id")
+  eventType           String   @map("event_type")
+  hostname            String
+  sentAt              DateTime @map("sent_at") @db.Timestamptz
+  finishedAt          DateTime? @map("finished_at") @db.Timestamptz
+  httpStatus          Int?     @map("http_status")
+  errorMessage        String?  @map("error_message") @db.Text
+  durationMs          Int?     @map("duration_ms")
+  requestEncrypted    String   @map("request_encrypted") @db.Text
+  responseEncrypted   String?  @map("response_encrypted") @db.Text
+  responseTruncated   Boolean  @default(false) @map("response_truncated")
+  responseBytes       Int?     @map("response_bytes")
+  responseContentType String?  @map("response_content_type")
+  responseEncoding    String?  @map("response_encoding")
+
+  @@index([sentAt, id])
+  @@index([orderId, sentAt])
+  @@index([eventType, sentAt])
+  @@map("cck_webhook_attempt")
+}
+
+model CckStoreConfirmation {
+  orderId String @id @map("order_id")
+
+  @@map("cck_store_confirmation")
+}
+
 model DidiOrderWebhookForwardDelivery {
   id               String                                @id @default(uuid()) @db.Uuid
   targetId         String                                @map("target_id") @db.Uuid

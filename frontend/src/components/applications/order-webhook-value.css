@@ -1,0 +1,69 @@
+.owv-tabs .tab { background: transparent; border-top: 0; border-right: 0; border-left: 0; font-family: inherit; }
+.owv { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; color: var(--text-primary); font-size: .82rem; line-height: 1.45; font-variant-numeric: tabular-nums; }
+.owv h2, .owv h3, .owv p, .owv dl, .owv dd { margin: 0; }
+.owv h2 { font-size: 1.05rem; font-weight: 700; }
+.owv h3 { font-size: .9rem; font-weight: 700; }
+.owv small, .owv p, .owv-period > span { color: var(--text-muted); font-size: .76rem; }
+.owv-filter, .owv-tile, .owv-apps, .owv-empty {
+  padding: 16px 18px; border: 1px solid var(--border); background: var(--surface); border-radius: 14px; min-width: 0;
+}
+.owv-period, .owv-intro, .owv-title, .owv-breakdown > div {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.owv-period { justify-content: flex-start; gap: 6px; margin-bottom: 14px; }
+.owv-period > span { margin-left: auto; }
+.owv-period > button, .owv-apps td button {
+  background: transparent; border: 0; font: inherit; cursor: pointer; font-weight: 600;
+}
+.owv-period > button { color: var(--text-secondary); padding: 6px 11px; border-radius: 8px; }
+.owv-period > button:hover, .owv tbody tr:hover { background: var(--surface-hover); }
+.owv-period > button[aria-pressed="true"] { color: var(--orange-dark); background: var(--orange-muted); }
+.owv-options { display: grid; gap: 10px; align-items: end; grid-template-columns: 1.1fr 1.1fr 1fr 1.65fr 1.4fr auto auto; }
+.owv-options label { color: var(--text-secondary); font-size: .75rem; font-weight: 600; min-width: 0; display: grid; gap: 5px; }
+.owv-options input, .owv-options select { min-width: 0; width: 100%; font-size: .78rem; font-weight: 400; padding: 8px; }
+.owv-options .btn { min-height: 36px; justify-content: center; }
+.owv p[role="alert"], .owv .owv-missing { margin-top: 6px; color: var(--amber-text); }
+.owv-intro h2 span { display: inline-block; font-weight: 600; font-size: .8rem; margin-left: 8px; color: var(--green-text); }
+.owv-intro p { margin-top: 3px; overflow-wrap: anywhere; }
+.owv-tiles { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }
+.owv-title h3 { background: var(--surface-2); padding: 3px 8px; border: 1px solid var(--border); border-radius: 7px; font-size: .8rem; letter-spacing: .04em; }
+.owv-title span { color: var(--text-secondary); font-weight: 600; font-size: .76rem; }
+.owv-amount { display: block; font-size: clamp(1.5rem, 2.1vw, 2rem); line-height: 1.22; margin: 2px 0 5px; letter-spacing: -.035em; overflow-wrap: anywhere; }
+.owv-tile p b { color: var(--text-primary); font-weight: 600; }
+.owv-meter { display: flex; margin: 18px 0 12px; height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; }
+.owv-meter span:first-child, .owv-breakdown > div:first-child dt::before { background: var(--green); }
+.owv-meter span:last-child, .owv-breakdown > div:nth-child(2) dt::before { background: var(--red); }
+.owv-breakdown { display: grid; gap: 6px; font-size: .76rem; }
+.owv-breakdown dt { display: flex; align-items: center; gap: 6px; color: var(--text-secondary); }
+.owv-breakdown dt::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--border-strong); }
+.owv-breakdown dd { font-weight: 600; }
+.owv-fields { border-top: 1px solid var(--border); padding-top: 10px; margin-top: 14px !important; display: grid; gap: 6px; font-size: .76rem; }
+.owv-fields > div { display: flex; flex-wrap: wrap; gap: 4px; justify-content: space-between; }
+.owv-fields dt { color: var(--text-secondary); }
+.owv-fields dd { font-weight: 600; }
+.owv .owv-basis { margin-top: 13px; }
+.owv .owv-source { margin-top: -6px; }
+.owv-help summary { font-size: .78rem; color: var(--text-secondary); cursor: pointer; font-weight: 600; }
+.owv-help p { margin-top: 6px; max-width: 100ch; }
+.owv-apps { padding: 0; overflow: hidden; }
+.owv-apps h3 { margin: 16px 18px; }
+.owv-scroll { overflow: auto; max-height: 480px; }
+.owv-scroll table { width: 100%; font-size: .78rem; border-collapse: collapse; }
+.owv-scroll th { position: sticky; top: 0; background: var(--surface-2); color: var(--text-muted); font-size: .74rem; }
+.owv-scroll :is(th,td) { white-space: nowrap; padding: 11px 14px; text-align: right; border-top: 1px solid var(--border); }
+.owv-scroll :is(th,td):first-child { text-align: left; }
+.owv-apps td button { color: var(--orange-dark); padding: 0; }
+.owv-apps td button:hover { text-decoration: underline; }
+@media (max-width: 1340px) {
+  .owv-options { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .owv-options label:nth-child(5) { grid-column: span 2; }
+}
+@media (max-width: 760px) {
+  .owv-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .owv-options label:nth-child(5) { grid-column: span 2; }
+  .owv-period > span { flex-basis: 100%; }
+  .owv-filter, .owv-tile { padding: 13px; }
+  .owv-period > button { padding: 5px 7px; font-size: .72rem; }
+  .owv-period { gap: 4px; }
+  .owv-intro h2 span { display: block; margin: 2px 0; }
+}

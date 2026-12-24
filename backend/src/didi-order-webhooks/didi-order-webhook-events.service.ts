@@ -2,6 +2,8 @@ import { BadRequestException, Inject, Injectable, NotFoundException } from '@nes
 import { DidiOrderWebhookShopResolutionSource, Prisma } from '@prisma/client';
 import { API_DATABASE, PrismaService } from '../prisma/prisma.service';
 import { CentralOrderWebhookEventsQueryDto } from './dto/central-order-webhook-events-query.dto';
+import { ConfirmedOrderValueQueryDto } from './dto/confirmed-order-value-query.dto';
+import { confirmedOrderValue } from './confirmed-order-value';
 import { OrderWebhookEventsQueryDto } from './dto/order-webhook-events-query.dto';
 import {
   decimalString,
@@ -88,6 +90,10 @@ export class DidiOrderWebhookEventsService {
       ...result,
       application: { id: application.id, appName: application.appName },
     };
+  }
+
+  confirmedValue(query: ConfirmedOrderValueQueryDto) {
+    return confirmedOrderValue(this.prisma, query);
   }
 
   async findAllGlobal(query: CentralOrderWebhookEventsQueryDto) {
