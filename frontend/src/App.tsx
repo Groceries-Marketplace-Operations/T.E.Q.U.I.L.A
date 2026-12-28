@@ -1,7 +1,7 @@
 import { BrowserRouter, Navigate, Routes, Route } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AuthProvider } from './auth/AuthContext';
-import { LangProvider } from './i18n';
+import { LangProvider, useT } from './i18n';
 import PrivateRoute from './auth/PrivateRoute';
 import AppLayout from './components/layout/AppLayout';
 import Login from './pages/Login';
@@ -26,16 +26,9 @@ import InvitePage from './pages/InvitePage';
 import AuthCallback from './pages/AuthCallback';
 import AuthError from './pages/AuthError';
 import NotFound from './pages/NotFound';
-import AutoTurnOffItemsPage from './pages/integrations/AutoTurnOffItemsPage';
 import AdminPanel from './pages/admin/AdminPanel';
-import AutoFetchPage from './pages/integrations/AutoFetchPage';
-import StoreEmergenciesPage from './pages/integrations/StoreEmergenciesPage';
 import SftpApplicationsPage from './pages/admin/SftpApplicationsPage';
-import ForcedOpenStoresPage from './pages/integrations/ForcedOpenStoresPage';
-import IntegrationsPage from './pages/integrations/IntegrationsPage';
 import { lazy, Suspense } from 'react';
-import FileIntegrationsPage from './pages/integrations/FileIntegrationsPage';
-import PromotionApiPage from './pages/integrations/PromotionApiPage';
 import PermissionRoute from './auth/PermissionRoute';
 import { useAuth } from './auth/AuthContext';
 import { fallbackHomePath, hasPermission, sftpProcessingReadPermissions, stockControlReadPermissions, taskCreationPermissions } from './auth/permissions';
@@ -43,18 +36,34 @@ import AccessDenied from './pages/AccessDenied';
 import RoleAccessPage from './pages/admin/RoleAccessPage';
 import StoreOnboardingPage from './pages/integrations/StoreOnboardingPage';
 import { ThemeProvider } from './theme/ThemeContext';
-import SftpApiPage from './pages/integrations/SftpApiPage';
-import SftpApiProductsPage from './pages/integrations/SftpApiProductsPage';
-import CompletionRatePage from './pages/integrations/CompletionRatePage';
 import AppShopInventoryPage from './pages/admin/AppShopInventoryPage';
-import StockControlPage from './pages/integrations/StockControlPage';
-import SftpDictionaryPage from './pages/integrations/SftpDictionaryPage';
-import PromoManagerPage from './pages/integrations/PromoManagerPage';
 
 const StoreMonitorPage = lazy(() => import('./pages/integrations/StoreMonitorPage'));
+const AutoFetchPage = lazy(() => import('./pages/integrations/AutoFetchPage'));
+const CompletionRatePage = lazy(() => import('./pages/integrations/CompletionRatePage'));
+const PromotionApiPage = lazy(() => import('./pages/integrations/PromotionApiPage'));
+const PromoManagerPage = lazy(() => import('./pages/integrations/PromoManagerPage'));
+const FileIntegrationsPage = lazy(() => import('./pages/integrations/FileIntegrationsPage'));
+const StoreEmergenciesPage = lazy(() => import('./pages/integrations/StoreEmergenciesPage'));
+const ForcedOpenStoresPage = lazy(() => import('./pages/integrations/ForcedOpenStoresPage'));
+const IntegrationsPage = lazy(() => import('./pages/integrations/IntegrationsPage'));
+const AutoTurnOffItemsPage = lazy(() => import('./pages/integrations/AutoTurnOffItemsPage'));
+const SftpApiPage = lazy(() => import('./pages/integrations/SftpApiPage'));
+const SftpApiProductsPage = lazy(() => import('./pages/integrations/SftpApiProductsPage'));
+const SftpDictionaryPage = lazy(() => import('./pages/integrations/SftpDictionaryPage'));
+const StockControlPage = lazy(() => import('./pages/integrations/StockControlPage'));
 const qc = new QueryClient({ defaultOptions: { queries: { retry: 1, staleTime: 30_000 } } });
 
-const protectedPage = (permission: string | string[], page: React.ReactNode) => <PermissionRoute permission={permission}>{page}</PermissionRoute>;
+function LoadingPage() {
+  const t = useT();
+  return <main className="main-content" role="status" aria-busy="true">{t('common.loading')}</main>;
+}
+
+const protectedPage = (permission: string | string[], page: React.ReactNode) => (
+  <PermissionRoute permission={permission}>
+    <Suspense fallback={<LoadingPage />}>{page}</Suspense>
+  </PermissionRoute>
+);
 
 function HomeRoute() {
   const { account } = useAuth();
@@ -109,9 +118,7 @@ export default function App() {
               <Route path="applications" element={protectedPage('applications.manage', <ApplicationsPage />)} />
               <Route path="applications/webhook-logs" element={protectedPage('applications.update', <OrderWebhookLogsPage />)} />
               <Route path="integrations/auto-open" element={protectedPage('integrations.forced_open', <IntegrationsPage />)} />
-              <Route path="integrations/store-monitor" element={protectedPage('integrations.forced_open',
-                <Suspense fallback={<main className="main-content" aria-busy="true" />}><StoreMonitorPage /></Suspense>
-              )} />
+              <Route path="integrations/store-monitor" element={protectedPage('integrations.forced_open', <StoreMonitorPage />)} />
               <Route path="integrations/completion-rate" element={protectedPage('integrations.completion_rate', <CompletionRatePage />)} />
               <Route path="integrations/forced-open" element={protectedPage('integrations.forced_open', <ForcedOpenStoresPage />)} />
               <Route path="integrations/auto-turn-off" element={protectedPage('integrations.auto_turn_off', <AutoTurnOffItemsPage />)} />

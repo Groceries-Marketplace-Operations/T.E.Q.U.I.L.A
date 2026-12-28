@@ -78,6 +78,12 @@ export class AutoFetchController {
     return this.service.stopBrand(id, brandId);
   }
 
+  @Get('pools/:id/brands/:brandId/checks')
+  async checks(@Param('id') id: string, @Param('brandId') brandId: string, @CurrentUser() user: JwtUser) {
+    await this.assertKindAccess(user, AutoFetchKind.stores);
+    return this.service.checks(id, brandId);
+  }
+
   @Get('pools/:id/executions')
   async executions(
     @Param('id') id: string,

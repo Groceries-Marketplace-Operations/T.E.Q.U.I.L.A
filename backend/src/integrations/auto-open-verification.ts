@@ -1,4 +1,5 @@
 import { decrypt } from '../common/crypto.util';
+import { storeRead } from '../shops/didi-read-budget';
 import { DIDI_BASE, fetchWithEndpointContext, parseJsonKeepingIds } from '../queue/handlers/didi-food.util';
 
 export type OpeningShop = { shopId: string; appShopId: string; name?: string | null };
@@ -32,7 +33,8 @@ export class OpeningRejected extends Error {}
 
 export function openingFailure(error: unknown, stage: 'auth' | 'guard' | 'write'): OpeningEvidence {
   const code = error instanceof OpeningRejected ? error.message
-    : error instanceof Error && /\bHTTP 429\b/i.test(error.message) ? 'HTTP 429'
+    : error instanceof Error && /\bHTTP (?:401|403|408|429|5\d\d)\b/i.test(error.message)
+      ? error.message.match(/\bHTTP (?:401|403|408|429|5\d\d)\b/i)![0].toUpperCase()
     : error instanceof Error ? /errno=(-?\d{1,12})\b/.exec(error.message)?.[1] : undefined;
   if (stage === 'auth') return { outcome: 'failed', reason: 'auth', code };
   if (stage === 'guard') {
@@ -55,6 +57,9 @@ export async function requestOpening(authToken: string): Promise<void> {
     signal: AbortSignal.timeout(8000),
   });
   const text = await response.text();
+  // A timeout or gateway error is not proof of rejection. Use readback,
+  // never send a second setStatus to discover the result of the first one.
+  if (response.status === 408 || response.status >= 500) throw new Error('HTTP ' + response.status);
   if (response.status === 429) throw new OpeningRejected('HTTP 429');
   const body = parseJsonKeepingIds(text);
   if (!response.ok || (body?.errno != null && body.errno !== 0)) {
@@ -64,11 +69,12 @@ export async function requestOpening(authToken: string): Promise<void> {
 }
 
 // Read after the write and outside the opening permit. Never repeat a write to verify it.
-export async function verifyOpening(shop: OpeningShop, token: string): Promise<OpeningEvidence> {
+export async function verifyOpening(shop: OpeningShop, token: string, appId?: string): Promise<OpeningEvidence> {
   try {
-    const response = await fetchWithEndpointContext('GET /v1/shop/shop/detail',
+    const request = () => fetchWithEndpointContext('GET /v1/shop/shop/detail',
       DIDI_BASE + '/v1/shop/shop/detail?auth_token=' + encodeURIComponent(token),
       { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(8000) });
+    const response = appId ? await storeRead(appId, 'detail', request) : await request();
     const text = await response.text();
     if (response.status === 429) return { outcome: 'unverified', reason: 'detail', code: 'HTTP 429' };
     const body = parseJsonKeepingIds(text);

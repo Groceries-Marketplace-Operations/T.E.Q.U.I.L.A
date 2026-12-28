@@ -72,6 +72,10 @@ const issueNames: Record<string, string> = {
 };
 
 export function describeIssue(reason: string, code?: string | null) {
+  if (code === '10005' || code === 'HTTP 429') return 'límite temporal de DiDi ' + code;
+  if (code === 'HTTP 401' || code === 'HTTP 403') return 'autorización rechazada ' + code;
+  if (code === 'HTTP 408' || /^HTTP 5\d\d$/.test(code ?? '')) return 'respuesta temporal de DiDi ' + code;
+  if (!code && (reason === 'auth' || reason === 'verify_auth')) return 'autenticación sin confirmar';
   return (issueNames[reason] ?? 'otra causa') + (code ? ' ' + label(code) : '');
 }
 

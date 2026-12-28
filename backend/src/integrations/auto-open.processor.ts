@@ -17,7 +17,7 @@ import { AutoOpenLimits } from './auto-open-limits';
 import { refreshOpeningCounts } from './auto-open-counts';
 import { retryRead, yieldToOrders } from '../prisma/pool-control';
 import { AutoOpenSelectionService } from './auto-open-selection.service';
-import { StoreOpeningGuardService } from './store-opening-guard.service';
+import { OpeningTargetChanged, StoreOpeningGuardService } from './store-opening-guard.service';
 import { isEmergencyConflict } from './store-emergency-status';
 import { isCrClosureConflict } from './store-cr.util';
 
@@ -433,7 +433,7 @@ export class AutoOpenProcessor extends WorkerHost {
         select: {
           id: true,
           brandName: true,
-          application: { select: { appId: true, appSecret: true, deletedAt: true } },
+          application: { select: { id: true, appId: true, appSecret: true, deletedAt: true } },
           shops: {
             where: { deletedAt: null },
             select: { id: true, shopId: true, appShopId: true, name: true },
@@ -515,7 +515,7 @@ export class AutoOpenProcessor extends WorkerHost {
             await yieldToOrders();
             let token: string;
             try {
-              token = await getAuthToken(app.appId, secret, shop.appShopId, AbortSignal.timeout(30_000));
+              token = await getAuthToken(app.appId, secret, shop.appShopId, AbortSignal.timeout(30_000), { background: true });
               this.limits.recordAuth(authKey, false);
             } catch (error) {
               const evidence = openingFailure(error, 'auth');
@@ -540,6 +540,8 @@ export class AutoOpenProcessor extends WorkerHost {
                 claimedShops.add(shop.shopId);
                 await this.openingGuard.withOpeningPermit({
                   shopId: shop.id, operation: 'auto_open',
+                  expected: { shopId: shop.shopId, appShopId: shop.appShopId,
+                    brandId: brand.id, applicationId: app.id, appId: app.appId },
                   execute: () => {
                     startedWrite = true;
                     return requestOpening(token);
@@ -548,6 +550,7 @@ export class AutoOpenProcessor extends WorkerHost {
               });
               if (skipped) return skipped;
             } catch (error) {
+              if (error instanceof OpeningTargetChanged) return { outcome: 'failed', reason: 'identity' };
               if (isCrClosureConflict(error)) return { outcome: 'cr', reason: 'cr' };
               if (isEmergencyConflict(error)) return { outcome: 'emergency', reason: 'emergency' };
               const failure = openingFailure(error, startedWrite ? 'write' : 'guard');
@@ -564,7 +567,7 @@ export class AutoOpenProcessor extends WorkerHost {
           const token = verificationToken;
           if (!token) return opening;
           await sleep(500);
-          const detail = await this.limits.readback(app.appId, () => verifyOpening(shop, token));
+          const detail = await this.limits.readback(app.appId, () => verifyOpening(shop, token, app.appId));
           return detail.outcome === 'opened' ? detail : opening;
         };
         const opened = await Promise.allSettled(batch.map(openShop));

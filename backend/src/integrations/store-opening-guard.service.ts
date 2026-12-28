@@ -9,10 +9,15 @@ import {
 
 export interface StoreOpeningPermitOptions<T> {
   shopId: string;
+  expected?: { brandId: string; applicationId: string; appId: string; appShopId: string; shopId: string };
   allowedEmergencyId?: string;
   operation: string;
   validate?: (tx: Prisma.TransactionClient) => Promise<void>;
   execute: () => Promise<T>;
+}
+
+export class OpeningTargetChanged extends Error {
+  constructor() { super('Store or application changed before opening'); }
 }
 
 export interface StoreOpeningPreflightOptions {
@@ -100,7 +105,10 @@ export class StoreOpeningGuardService {
   async withOpeningPermit<T>(options: StoreOpeningPermitOptions<T>): Promise<T> {
     return this.prisma.$transaction(async tx => {
       const permitStartedAt = Date.now();
-      const shop = await tx.shop.findUnique({
+      const expected = options.operation === 'auto_open' ? options.expected : undefined;
+      if (options.operation === 'auto_open' && !expected) throw new OpeningTargetChanged();
+      const shop = expected ? { id: options.shopId, shopId: expected.shopId, brandId: expected.brandId, deletedAt: null }
+        : await tx.shop.findUnique({
         where: { id: options.shopId },
         select: { id: true, shopId: true, brandId: true, deletedAt: true },
       });
@@ -134,6 +142,21 @@ export class StoreOpeningGuardService {
         if (closure) throw crClosureConflict(closure.blockedUntil);
       }
       if (options.validate) await options.validate(tx);
+      if (expected) {
+        // The token was obtained before waiting for the brand permit. Lock the
+        // exact current binding until the bounded write ends. Never follow a move.
+        const match = await tx.$queryRaw<{ id: string }[]>`
+          SELECT s.id FROM shop s
+          JOIN brand b ON b.id = s.brand_id
+          JOIN application a ON a.id = b.application_id
+          WHERE s.id = ${options.shopId}::uuid AND s.shop_id = ${expected.shopId}
+            AND s.app_shop_id = ${expected.appShopId} AND b.id = ${expected.brandId}::uuid
+            AND a.id = ${expected.applicationId}::uuid AND a.app_id = ${expected.appId}
+            AND s.deleted_at IS NULL AND b.deleted_at IS NULL AND a.deleted_at IS NULL
+          FOR SHARE OF s, b, a NOWAIT
+        `;
+        if (match.length !== 1) throw new OpeningTargetChanged();
+      }
       if (Date.now() - permitStartedAt > OPENING_PERMIT_PRE_WRITE_BUDGET_MS) {
         throw new Error(`Opening permit for ${options.operation} expired before the provider write`);
       }

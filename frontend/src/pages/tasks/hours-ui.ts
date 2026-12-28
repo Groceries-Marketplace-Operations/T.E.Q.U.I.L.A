@@ -2,6 +2,15 @@ import { intlLocaleForLang, useLang, type Lang } from '../../i18n';
 import { hoursMessage } from './hours-message';
 
 const dictionary: Record<string, [string,string]> = {
+  "Store inventory coverage": ["Cobertura del inventario de tiendas","门店清单核验范围"],
+  "Store verification data is unavailable. You can still review the hours.": ["La cobertura de tiendas no está disponible. Puedes seguir revisando los horarios.","暂无门店核验数据，仍可继续查看营业时间。"],
+  "Latest check (local time)": ["Última revisión (hora local)","最近一次核验（本地时间）"],
+  "No checks yet": ["Sin revisiones","尚未核验"],
+  "Confirmed in the last 24 hours": ["Confirmadas en las últimas 24 h","最近 24 小时内已确认"],
+  "Pending verification": ["Pendientes de confirmar","待确认"],
+  "Review the selected stores before proceeding. Pending stores remain in the request.": ["Revisa las tiendas seleccionadas antes de continuar. Las pendientes siguen incluidas en la solicitud.","继续前请检查所选门店。待确认的门店仍包含在本次申请中。"],
+  "Review coverage by brand": ["Ver cobertura por marca","按品牌查看核验情况"],
+  "{n} of {total}": ["{n} de {total}","{n} / {total}"],
   "Choose a time less than 365 days away. Older tasks are archived.": ["Elige una fecha a menos de 365 días. Las tareas se archivan al cumplir un año.","请选择 365 天以内的时间。旧任务将被归档。"],
   "Tequila checks scheduled updates every 5 minutes. A request for 09:02 can start at 09:05.": ["Tequila revisa las tareas programadas cada 5 minutos. Una actualización para las 09:02 puede iniciar a las 09:05.","Tequila 每 5 分钟检查一次定时任务。安排在 09:02 的更新可在 09:05 开始。"],
   "My requests": ["Mis solicitudes","我的申请"],

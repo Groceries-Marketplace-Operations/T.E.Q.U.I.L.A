@@ -14,7 +14,7 @@ import { useHoursApprovalAccess } from './useHoursApprovalAccess';
 import { useHoursUi } from './hours-ui';
 import { defaultZone, describeTiming, wallClock } from './hours-time';
 import { HoursCalendar } from './HoursCalendar';
-import { HoursDetails } from './HoursDetails';
+import { HoursCoverage, HoursDetails } from './HoursDetails';
 import './special-hours.css';
 import './hours-workspace.css';
 import './hours-approvals.css';
@@ -463,6 +463,7 @@ function Detail({ id, accountId, access }: { id: string; accountId: string; acce
       </tr>)}</tbody></table></div>
     </section>}
     {row.groups.length ? <section className="hours-panel ha-panel ha-preview">
+      {row.status === 'pending' && <HoursCoverage groups={row.groups}/>}
       <HoursCalendar groups={row.groups} effectiveFrom={date}/>
       <HoursDetails preview={{ groups: row.groups, merchant: false }}/>
     </section> : !row.warning && <p className="ha-note">{l('absent')}</p>}

@@ -21,8 +21,8 @@ export async function checkStore(shop: Target, encryptionKey = process.env.APP_S
   if (!shop.appId || !secret) return { key, at: Date.now(), reason: 'configuration' };
   let result: OpeningEvidence;
   try {
-    const token = await getAuthToken(shop.appId, secret, shop.appShopId, AbortSignal.timeout(8000));
-    result = token ? await verifyOpening(shop, token) : { outcome: 'unverified', reason: 'auth' };
+    const token = await getAuthToken(shop.appId, secret, shop.appShopId, AbortSignal.timeout(8000), {background: true});
+    result = token ? await verifyOpening(shop, token, shop.appId) : { outcome: 'unverified', reason: 'auth' };
   } catch (err) {
     result = openingFailure(err, 'auth');
   }

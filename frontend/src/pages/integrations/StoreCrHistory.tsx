@@ -39,6 +39,10 @@ const rate = (value: number | null) => value == null ? '—' : `${value.toFixed(
 const total = (row: Counts) => row.completed + row.cancelled;
 
 function Status({ value, alert = false }: { value: string; alert?: boolean }) {
+  const l = useCrLanguage();
+  if (value === 'observed_closed') return <span className="cr-pill warn">
+    {l('Ya cerrada al verificar', 'Already closed on verification', '核实时已关闭')}
+  </span>;
   const tone = ['sent', 'healthy'].includes(value) ? 'good'
     : ['closed', 'failed', 'destination_unconfigured'].includes(value) ? 'bad'
     : ['pending', 'unknown', 'closing', 'incomplete', 'closure_requested'].includes(value) ? 'warn' : '';
@@ -173,7 +177,7 @@ export default function StoreCrHistory({ brandId, view }: { brandId: string; vie
       <td data-label="Órdenes">{orders(row, `${row.shopName} · ${row.appShopId} · ${date(row.evaluatedAt)}`)}</td>
       <td data-label="Resultado"><Status value={row.status} /><small>{trigger(row, l)} · {l('Intentos', 'Attempts', '尝试次数')} {row.attempts}/3</small>
         {row.closedAt && <small>{date(row.closedAt)}</small>}{row.error && <small className="cr-error">{row.error}</small>}</td>
-      <td data-label="Protección hasta">{['pending', 'closing', 'closed', 'unknown'].includes(row.status) ? date(row.blockedUntil) : '—'}</td>
+      <td data-label="Protección hasta">{['pending', 'closing', 'closed', 'unknown', 'observed_closed', 'failed'].includes(row.status) ? date(row.blockedUntil) : '—'}</td>
       <td data-label="D-Chat">{labels[row.notificationStatus] ?? row.notificationStatus}<small>{row.notificationAttempts}/3</small></td>
     </tr>) : stores.data?.decisions.map(row =>
     <tr key={row.id}>

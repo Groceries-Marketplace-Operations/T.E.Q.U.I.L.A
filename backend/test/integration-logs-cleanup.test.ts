@@ -92,7 +92,7 @@ test('72-hour boundary is strict; active work and recently completed SFTP runs s
     assert.deepEqual(h.state.requests.map(row => row.id), ['boundary', 'recent', 'active']);
     assert.deepEqual(h.state.runs.map(row => row.id), ['boundary', 'recent-finish', 'active', 'pending']);
     assert.deepEqual(h.state.uploads.map(row => row.id), ['active-upload']);
-    assert.deepEqual(h.state.files, [{ id: 'marker', ruleId: 'rule', runId: null, fileName: 'old.csv', fileHash: null, error: null, status: 'needs_review' }]);
+    assert.deepEqual(h.state.files, [{ id: 'marker', ruleId: 'rule', runId: null, fileName: 'old.csv', fileHash: 'hash', error: null, status: 'needs_review' }]);
     await h.service.cleanup();
     assert.equal(h.state.files.length, 1, 'cleanup is idempotent and preserves deduplication');
     assert.equal(h.errors.length, 0);
@@ -189,7 +189,7 @@ test('large SFTP histories commit bounded child chunks and resume after reaching
     assert.equal(h.state.uploads.length, 1);
     assert.equal(h.state.runs.length, 1);
     assert.equal(h.state.files.length, 205, 'file identities must survive for deduplication');
-    assert.ok(h.state.files.every(file => file.runId === null && file.fileHash === null && file.error === null && file.status === 'accepted'));
+    assert.ok(h.state.files.every(file => file.runId === null && file.fileHash === 'hash' && file.error === null && file.status === 'accepted'));
     assert.ok(h.uploadDeleteSizes.every(count => count <= SFTP_UPLOAD_CLEANUP_BATCH_SIZE));
     assert.ok(h.logs.some(log => log.includes('SFTP to API: 0 registros') && log.includes('2500 envíos') && log.includes('fin=limite_de_lotes')));
     await h.service.cleanup();

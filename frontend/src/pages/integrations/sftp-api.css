@@ -28,8 +28,8 @@
 .sftp-brand-link { color: var(--text-primary); font-size: 14px; font-weight: 650; text-decoration: none; }
 .sftp-brand-link:hover { color: var(--orange, #f97316); text-decoration: underline; }
 .sftp-badge { display: inline-block; padding: 4px 9px; border-radius: 20px; background: var(--surface-hover); color: var(--text-muted); font-size: 11px; font-weight: 600; white-space: nowrap; }
-.sftp-succeeded, .sftp-accepted { background: var(--green-bg); color: var(--green-text); }
-.sftp-running, .sftp-pending, .sftp-sending { background: var(--blue-bg); color: var(--blue-text); }
+.sftp-succeeded { background: var(--green-bg); color: var(--green-text); }
+.sftp-running, .sftp-pending, .sftp-sending, .sftp-accepted, .sftp-confirmation_pending { background: var(--blue-bg); color: var(--blue-text); }
 .sftp-failed, .sftp-partial_failure, .sftp-needs_review, .sftp-unknown { background: var(--red-bg); color: var(--red-text); }
 .sftp-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
 .sftp-field { display: flex; flex-direction: column; gap: 8px; font-size: 13px; font-weight: 550; }

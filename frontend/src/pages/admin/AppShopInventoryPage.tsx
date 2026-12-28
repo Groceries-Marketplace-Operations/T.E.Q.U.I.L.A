@@ -42,7 +42,16 @@ function brandLabel(brand: ApplicationShopInventoryBrand) {
 }
 
 function brandFilterValue(brand: ApplicationShopInventoryBrand) {
-  return brand.brandExternalId || brand.brandName || '__unknown__';
+  if (brand.brandExternalId) return 'id:' + brand.brandExternalId;
+  return brand.brandName ? 'name:' + brand.brandName : '__unknown__';
+}
+
+function sourceLabel(source: ApplicationShopInventoryBrand['brandSource']) {
+  if (source === 'remote') return 'Listado de DiDi';
+  if (source === 'remote_id_local_name') return 'ID de DiDi · nombre de Tequila';
+  if (source === 'local') return 'Catálogo de Tequila';
+  if (source === 'mixed') return 'Fuentes mixtas · ver tiendas';
+  return 'Sin identificar';
 }
 
 export default function AppShopInventoryPage() {
@@ -135,7 +144,9 @@ export default function AppShopInventoryPage() {
     try {
       await applicationShopInventoryApi.fetch(inventory.id);
       setSelectedPreference(inventory.id);
-      setNotice('Consulta encolada. Puedes permanecer en esta pantalla para ver el progreso.');
+      setPage(1);
+      setBrandFilter('');
+      setShopQuery('');
       await refreshLocalViews();
     } catch (cause) {
       setError(errorMessage(cause, 'No se pudo iniciar la consulta.'));
@@ -177,7 +188,7 @@ export default function AppShopInventoryPage() {
             <h1>Inventario de tiendas por app</h1>
             <span className="badge app-shop-inventory-super-badge">Sólo Super Admin</span>
           </div>
-          <p>Añade Applications, consulta su universo completo de tiendas y revisa brands y cobertura sin alterar el catálogo operativo.</p>
+          <p>Consulta las tiendas y marcas vinculadas a cada aplicación. Actualizar este inventario conserva el catálogo operativo.</p>
         </div>
         <button className="btn btn-primary" onClick={() => { setAddOpen(true); setError(''); }}>
           Añadir aplicación
@@ -207,6 +218,7 @@ export default function AppShopInventoryPage() {
               </td></tr>}
               {inventories.map(inventory => {
                 const active = ACTIVE_STATUSES.has(inventory.fetchStatus);
+                const partial = inventory.fetchStatus === 'succeeded' && Boolean(inventory.lastError);
                 const applicationRemoved = Boolean(inventory.application.deletedAt);
                 return <tr
                   key={inventory.id}
@@ -215,7 +227,7 @@ export default function AppShopInventoryPage() {
                 >
                   <td><strong>{inventory.application.appName}</strong>{applicationRemoved && <span className="badge app-shop-inventory-removed-badge">Application retirada</span>}<span className="app-shop-inventory-cell-note td-mono">{inventory.application.appId}</span></td>
                   <td>{inventory.application.country}</td>
-                  <td><span className={`badge app-shop-inventory-status status-${inventory.fetchStatus}`}>{statusLabel(inventory.fetchStatus)}</span></td>
+                  <td><span className={`badge app-shop-inventory-status status-${partial ? 'queued' : inventory.fetchStatus}`}>{partial ? 'Parcial' : statusLabel(inventory.fetchStatus)}</span></td>
                   <td>{active
                     ? <span className="text-muted text-sm">{inventory.fetchShopsDiscovered}/{inventory.fetchExpectedShops ?? '…'} · {inventory.fetchPagesProcessed} pág.</span>
                     : '—'}</td>
@@ -244,11 +256,15 @@ export default function AppShopInventoryPage() {
           <div className="app-shop-inventory-progress-track"><span style={{ width: `${progress ?? 8}%` }} /></div>
         </section>}
         {selected.fetchStatus === 'failed' && selected.lastError && <div className="error-banner app-shop-inventory-banner">
-          La última actualización falló: {selected.lastError}. El snapshot exitoso anterior permanece intacto.
+          {selected.lastError} {selected.lastSuccessfulFetchAt && 'Se muestra el último inventario guardado.'}
+        </div>}
+        {selected.fetchStatus === 'succeeded' && selected.lastError && <div role="status" className="alert alert-warning app-shop-inventory-banner">
+          <strong>Inventario parcial. </strong>{selected.lastError}
+          {' '}Se guardaron {selected.totalShops.toLocaleString()} de {selected.fetchShopsDiscovered.toLocaleString()} tiendas.
         </div>}
 
         <section className="app-shop-inventory-stats">
-          <div className="stat-card orange-accent"><span>Tiendas totales</span><strong>{selected.totalShops.toLocaleString()}</strong></div>
+          <div className="stat-card orange-accent"><span>Tiendas guardadas</span><strong>{selected.totalShops.toLocaleString()}</strong></div>
           <div className="stat-card"><span>Brands</span><strong>{selected.totalBrands.toLocaleString()}</strong></div>
           <div className="stat-card"><span>Tiendas con brand</span><strong>{selected.identifiedBrandShops.toLocaleString()}</strong><small>de {selected.totalShops.toLocaleString()}</small></div>
           <div className="stat-card"><span>Última actualización</span><strong className="app-shop-inventory-date-stat">{formatDate(selected.lastSuccessfulFetchAt)}</strong></div>
@@ -256,7 +272,7 @@ export default function AppShopInventoryPage() {
 
         <section className="app-shop-inventory-detail-grid">
           <div className="card app-shop-inventory-brand-card">
-            <div className="app-shop-inventory-section-heading"><div><h2>Brands encontradas</h2><p>Fuente DiDi cuando está disponible; fallback al catálogo de Tequila.</p></div></div>
+            <div className="app-shop-inventory-section-heading"><div><h2>Marcas encontradas</h2><p>Si DiDi solo indica el nombre, el ID queda sin identificar. Si falta la marca, se usa el catálogo de la misma aplicación cuando coinciden ambos ID de tienda.</p></div></div>
             <div className="app-shop-inventory-brand-list">
               {brandsQuery.isLoading && <p className="text-muted">Cargando brands…</p>}
               {brandsQuery.isError && <div className="error-banner">{errorMessage(brandsQuery.error, 'No se pudieron cargar las brands.')}</div>}
@@ -267,7 +283,7 @@ export default function AppShopInventoryPage() {
                 className={`app-shop-inventory-brand-row${brandFilter === brandFilterValue(brand) ? ' active' : ''}`}
                 onClick={() => { setBrandFilter(current => current === brandFilterValue(brand) ? '' : brandFilterValue(brand)); setPage(1); }}
               >
-                <span><strong>{brandLabel(brand)}</strong><small>{brand.brandExternalId || 'brand_id no disponible'} · {brand.brandSource === 'remote' ? 'DiDi' : brand.brandSource === 'local' ? 'Tequila' : 'Sin identificar'}</small></span>
+                <span><strong>{brandLabel(brand)}</strong><small>{brand.brandExternalId || 'ID no disponible'} · {sourceLabel(brand.brandSource)}</small></span>
                 <b>{brand.shopCount.toLocaleString()}</b>
               </button>)}
             </div>
@@ -289,7 +305,11 @@ export default function AppShopInventoryPage() {
               {!shopsQuery.isLoading && !shopsQuery.isError && shops.length === 0 && <tr><td colSpan={5}><div className="empty-state"><p>No hay tiendas con estos filtros.</p></div></td></tr>}
               {shops.map(shop => <tr key={shop.id}>
                 <td><strong>{shop.shopName || 'Sin nombre'}</strong>{shop.address && <span className="app-shop-inventory-cell-note">{shop.address}</span>}</td>
-                <td>{shop.brandName || shop.brandExternalId || <span className="text-muted">Sin identificar</span>}</td>
+                <td>{shop.brandName || shop.brandExternalId || <span className="text-muted">Sin identificar</span>}
+                  {shop.brandSource && <span className="app-shop-inventory-cell-note">
+                    {shop.brandName && (shop.brandExternalId || 'ID no disponible')}{shop.brandName && ' · '}{sourceLabel(shop.brandSource)}
+                  </span>}
+                </td>
                 <td className="td-mono">{shop.appShopId}</td>
                 <td className="td-mono">{shop.shopId}</td>
                 <td>{shop.city || '—'}</td>

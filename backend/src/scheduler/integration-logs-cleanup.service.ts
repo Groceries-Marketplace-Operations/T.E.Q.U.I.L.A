@@ -106,7 +106,8 @@ export class IntegrationLogsCleanupService {
         where: { runId }, select: { id: true }, take: SFTP_FILE_BATCH_SIZE,
       });
       if (files.length) await tx.sftpApiProcessedFile.updateMany({
-        where: { runId, id: { in: files.map(row => row.id) } }, data: { runId: null, fileHash: null, error: null },
+        // Keep the content fingerprint to distinguish a replacement from a touched file.
+        where: { runId, id: { in: files.map(row => row.id) } }, data: { runId: null, error: null },
       });
       const uploads = await tx.sftpApiUpload.findMany({
         where: { runId }, select: { id: true }, take: SFTP_UPLOAD_CLEANUP_BATCH_SIZE,

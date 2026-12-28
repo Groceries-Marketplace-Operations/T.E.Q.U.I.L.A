@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
-import { ApplicationShopInventoryFetchStatus, Prisma } from '@prisma/client';
+import { ApplicationShopInventoryFetchStatus, Country, Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { decrypt } from '../common/crypto.util';
 import { DidiStoreBindingCoordinator } from '../file-integrations/didi-store-binding-coordinator.service';
@@ -18,6 +18,9 @@ import {
   redactSensitiveText,
 } from '../file-integrations/didi-store-bindings.util';
 import { PrismaService } from '../prisma/prisma.service';
+import { appendInventoryPage } from '../queue/handlers/store-list-strict';
+import { storeRead } from '../shops/didi-read-budget';
+import { unambiguousShopMappings } from '../shops/didi-shop-brand';
 import {
   DIDI_BASE,
   fetchWithEndpointContext,
@@ -26,7 +29,7 @@ import {
 
 const PAGE_SIZE = 100;
 const MAX_PAGES = 1_000;
-const REQUEST_TIMEOUT_MS = 45_000;
+const REQUEST_TIMEOUT_MS = 20_000;
 const CREATE_CHUNK_SIZE = 1_000;
 const STALE_RUN_MS = 5 * 60_000;
 
@@ -43,7 +46,7 @@ export interface RemoteInventoryShop {
 }
 
 interface StoredInventoryShop extends RemoteInventoryShop {
-  brandSource: 'remote' | 'local' | null;
+  brandSource: 'remote' | 'remote_id_local_name' | 'local' | null;
 }
 
 const INVENTORY_INCLUDE = {
@@ -83,9 +86,9 @@ export function parseProviderErrno(value: unknown): number | null {
   return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
-function parseNonNegativeCount(value: unknown): number | null {
-  const parsed = parseProviderErrno(value);
-  return parsed !== null && parsed >= 0 ? parsed : null;
+function identifier(value: unknown): string | null {
+  if (typeof value === 'string') return value.trim() || null;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? String(value) : null;
 }
 
 export function normalizeRemoteInventoryShop(value: unknown): RemoteInventoryShop | null {
@@ -93,14 +96,18 @@ export function normalizeRemoteInventoryShop(value: unknown): RemoteInventorySho
   if (!shop) return null;
   const brand = record(shop.brand ?? shop.brand_info);
   const poi = record(shop.poi_name);
-  const shopId = textValue(shop.shop_id);
-  const appShopId = textValue(shop.app_shop_id);
-  if (!shopId || !appShopId) return null;
+  const shopId = identifier(shop.shop_id);
+  const appShopId = identifier(shop.app_shop_id);
+  if (!shopId || !/^[1-9]\d*$/.test(shopId) || !appShopId || /^(null|undefined)$/i.test(appShopId)) return null;
+  const ids = [shop.brand_id, brand?.brand_id, brand?.id]
+    .filter(value => value != null && value !== '' && value !== 0 && value !== '0')
+    .map(identifier);
+  if (ids.some(id => !id || !/^[1-9]\d*$/.test(id) || id !== ids[0])) return null;
   return {
     shopId,
     appShopId,
     shopName: textValue(shop.shop_name ?? shop.name),
-    brandExternalId: textValue(shop.brand_id ?? brand?.brand_id ?? brand?.id),
+    brandExternalId: ids[0] ?? null,
     brandName: textValue(shop.brand_name ?? brand?.brand_name ?? brand?.name),
     city: textValue(shop.city_name ?? shop.city ?? poi?.city_name ?? poi?.city),
     address: textValue(shop.addr ?? shop.address ?? shop.announce ?? shop.poi_name),
@@ -324,8 +331,8 @@ export class ApplicationShopInventoryService implements OnModuleInit {
           : 'unknown';
       const group = groups.get(key) ?? { ...shop, shopCount: 0 };
       group.shopCount += 1;
-      if (!group.brandName && shop.brandName) group.brandName = shop.brandName;
-      if (group.brandSource !== shop.brandSource) group.brandSource = group.brandSource ?? shop.brandSource;
+      if (shop.brandName && (!group.brandName || shop.brandSource === 'remote')) group.brandName = shop.brandName;
+      if (group.brandSource !== shop.brandSource) group.brandSource = 'mixed';
       groups.set(key, group);
     }
     return {
@@ -358,6 +365,10 @@ export class ApplicationShopInventoryService implements OnModuleInit {
     }
     if (brand === '__unknown__') {
       filters.push({ brandExternalId: null, brandName: null });
+    } else if (brand?.startsWith('id:')) {
+      filters.push({ brandExternalId: brand.slice(3) });
+    } else if (brand?.startsWith('name:')) {
+      filters.push({ brandExternalId: null, brandName: { equals: brand.slice(5), mode: 'insensitive' } });
     } else if (brand) {
       filters.push({
         OR: [
@@ -408,13 +419,13 @@ export class ApplicationShopInventoryService implements OnModuleInit {
         },
       });
       if (claimed.count !== 1) return;
-      await this.executeFetch(next.id, next.activeRunId);
+      await this.executeFetch(next.id, next.activeRunId, startedAt);
     } finally {
       this.processing = false;
     }
   }
 
-  private async executeFetch(inventoryId: string, runId: string) {
+  private async executeFetch(inventoryId: string, runId: string, startedAt: Date) {
     let secret: string | undefined;
     try {
       const inventory = await this.prisma.applicationShopInventory.findUnique({
@@ -422,6 +433,7 @@ export class ApplicationShopInventoryService implements OnModuleInit {
         include: { application: true },
       });
       if (!inventory || inventory.activeRunId !== runId
+        || (inventory.fetchStartedAt && inventory.fetchStartedAt.getTime() !== startedAt.getTime())
         || inventory.fetchStatus !== ApplicationShopInventoryFetchStatus.running) return;
       if (inventory.application.deletedAt) {
         throw new ConflictException('The Application was removed before the inventory fetch started');
@@ -430,11 +442,16 @@ export class ApplicationShopInventoryService implements OnModuleInit {
       const remote = await this.fetchAllRemoteShops(
         inventoryId,
         runId,
+        startedAt,
         inventory.application.id,
         inventory.application.appId,
+        inventory.application.country,
         secret,
       );
-      const shops = await this.enrichFromLocalCatalog(inventory.application.id, remote);
+      if (!remote.shops.length && inventory.totalShops > 0) {
+        throw new ConflictException('DiDi devolvió un inventario vacío. Se conserva el inventario anterior.');
+      }
+      const shops = await this.enrichFromLocalCatalog(inventory.application.id, inventory.application.country, remote.shops);
       const fetchedAt = new Date();
       const identifiedBrandShops = shops.filter(shop => shop.brandExternalId || shop.brandName).length;
       const brandKeys = new Set(shops.flatMap(shop => {
@@ -445,9 +462,14 @@ export class ApplicationShopInventoryService implements OnModuleInit {
       await this.prisma.$transaction(async tx => {
         const current = await tx.applicationShopInventory.findUnique({
           where: { id: inventoryId },
-          select: { activeRunId: true, fetchStatus: true },
+          select: {
+            activeRunId: true, fetchStatus: true, fetchStartedAt: true,
+            application: { select: { id: true, appId: true, country: true, deletedAt: true } },
+          },
         });
-        if (current?.activeRunId !== runId
+        if (current?.activeRunId !== runId || current.fetchStartedAt?.getTime() !== startedAt.getTime()
+          || current.application.deletedAt || current.application.id !== inventory.application.id
+          || current.application.appId !== inventory.application.appId || current.application.country !== inventory.application.country
           || current.fetchStatus !== ApplicationShopInventoryFetchStatus.running) {
           throw new ConflictException('The inventory fetch lease was lost before publication');
         }
@@ -473,6 +495,9 @@ export class ApplicationShopInventoryService implements OnModuleInit {
           where: {
             id: inventoryId,
             activeRunId: runId,
+            fetchStartedAt: startedAt,
+            applicationId: inventory.application.id,
+            application: { appId: inventory.application.appId, country: inventory.application.country, deletedAt: null },
             fetchStatus: ApplicationShopInventoryFetchStatus.running,
           },
           data: {
@@ -483,7 +508,9 @@ export class ApplicationShopInventoryService implements OnModuleInit {
             totalShops: shops.length,
             identifiedBrandShops,
             totalBrands: brandKeys.size,
-            lastError: null,
+            lastError: remote.skipped
+              ? `Se omitieron ${remote.skipped} tiendas porque comparten App Shop ID con otras tiendas de la aplicación. Revisa sus vínculos en DiDi.`
+              : null,
           },
         });
         if (published.count !== 1) throw new ConflictException('The inventory fetch lease was lost during publication');
@@ -498,6 +525,7 @@ export class ApplicationShopInventoryService implements OnModuleInit {
         where: {
           id: inventoryId,
           activeRunId: runId,
+          fetchStartedAt: startedAt,
           fetchStatus: ApplicationShopInventoryFetchStatus.running,
         },
         data: {
@@ -514,84 +542,69 @@ export class ApplicationShopInventoryService implements OnModuleInit {
   private async fetchAllRemoteShops(
     inventoryId: string,
     runId: string,
+    startedAt: Date,
     applicationId: string,
     appId: string,
+    country: Country,
     appSecret: string,
-  ): Promise<RemoteInventoryShop[]> {
+  ): Promise<{ shops: RemoteInventoryShop[]; skipped: number }> {
+    const mappings = new Map<string, string>();
     const byShopId = new Map<string, RemoteInventoryShop>();
-    const appShopIds = new Map<string, string>();
-    let expectedTotal: number | null = null;
-    let pageNo = 1;
-    while (pageNo <= MAX_PAGES) {
-      await this.assertApplicationActive(applicationId);
-      let responseStatus = 0;
-      let responseOk = false;
-      let responseErrno: number | null = null;
-      let body: JsonRecord = {};
-      for (let attempt = 1; attempt <= 3; attempt += 1) {
-        const request = buildListBoundStoresRequest(appId, appSecret, pageNo, PAGE_SIZE);
-        const response = await this.coordinator.withShopListRateLimit(applicationId, () => fetchWithEndpointContext(
-          DIDI_LIST_BOUND_STORES_ENDPOINT,
-          `${DIDI_BASE}${DIDI_LIST_BOUND_STORES_PATH}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: request.body,
-            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-          },
-        ));
-        responseStatus = response.status;
-        responseOk = response.ok;
-        body = parseJsonKeepingIds(await response.text()) as JsonRecord;
-        responseErrno = parseProviderErrno(body.errno);
-        if (responseErrno !== 10005 || attempt === 3) break;
-      }
-      if (!responseOk || responseErrno !== 0) {
-        throw new Error(
-          `${DIDI_LIST_BOUND_STORES_ENDPOINT} failed on page ${pageNo}: `
-          + `${redactSensitiveText(body.errmsg || `HTTP ${responseStatus}`, [appSecret])} `
-          + `(errno=${responseErrno ?? 'invalid'})`,
+    let expectedTotal: number | undefined;
+    for (let pageNo = 1; pageNo <= MAX_PAGES; pageNo++) {
+      let data: JsonRecord | null = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        // Sign only after both queues grant a slot. Never expose the signed request or provider body.
+        const result = await this.coordinator.withShopListRateLimit(applicationId, () =>
+          storeRead(appId, 'list', async () => {
+            const app = await this.assertApplicationActive(applicationId);
+            if (app.appId !== appId || app.country !== country) {
+              throw new ConflictException('Cambió la aplicación durante la consulta del inventario.');
+            }
+            const request = buildListBoundStoresRequest(appId, appSecret, pageNo, PAGE_SIZE);
+            const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+            try {
+              const response = await fetchWithEndpointContext(
+                DIDI_LIST_BOUND_STORES_ENDPOINT,
+                `${DIDI_BASE}${DIDI_LIST_BOUND_STORES_PATH}`,
+                {
+                  method: 'POST',
+                  redirect: 'error',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: request.body,
+                  signal,
+                },
+              );
+              const text = await response.text();
+              signal.throwIfAborted();
+              if (response.status === 429) return { errno: 10005, data: null };
+              const body = record(parseJsonKeepingIds(text.replace(/"(shop_id|app_shop_id|brand_id|id)"\s+:/g, '"$1":')));
+              const errno = parseProviderErrno(body?.errno);
+              return { errno, data: response.ok && errno === 0 ? record(body?.data) : null };
+            } catch {
+              throw new Error(`DiDi no devolvió una respuesta válida a tiempo para la página ${pageNo}.`);
+            }
+          }),
         );
-      }
-      const data = record(body.data);
-      if (!data) throw new Error(`${DIDI_LIST_BOUND_STORES_ENDPOINT} returned no data object`);
-      const rawShops = Array.isArray(data.shops)
-        ? data.shops
-        : Array.isArray(data.shop_list)
-          ? data.shop_list
-          : null;
-      if (!rawShops) throw new Error(`${DIDI_LIST_BOUND_STORES_ENDPOINT} returned no shop list`);
-      const rawTotal = parseNonNegativeCount(data.total_cnt ?? data.total);
-      if (rawTotal === null) throw new Error(`${DIDI_LIST_BOUND_STORES_ENDPOINT} returned an invalid total`);
-      if (expectedTotal === null) expectedTotal = rawTotal;
-      else if (expectedTotal !== rawTotal) {
-        throw new Error(`${DIDI_LIST_BOUND_STORES_ENDPOINT} total changed during pagination; retry the fetch`);
-      }
-      for (const rawShop of rawShops) {
-        const shop = normalizeRemoteInventoryShop(rawShop);
-        if (!shop) throw new Error(`${DIDI_LIST_BOUND_STORES_ENDPOINT} returned a shop without shop_id or app_shop_id`);
-        const previous = byShopId.get(shop.shopId);
-        if (previous && previous.appShopId !== shop.appShopId) {
-          throw new Error(`${DIDI_LIST_BOUND_STORES_ENDPOINT} returned conflicting app_shop_id values for one shop_id`);
+        if (result.errno === 10005 && attempt < 3) continue;
+        if (!result.data) {
+          throw new Error(`No se pudo consultar la página ${pageNo} de DiDi (errno=${result.errno ?? 'inválido'}).`);
         }
-        const previousShopId = appShopIds.get(shop.appShopId);
-        if (previousShopId && previousShopId !== shop.shopId) {
-          throw new Error(`${DIDI_LIST_BOUND_STORES_ENDPOINT} returned one app_shop_id for multiple shop_id values`);
-        }
-        byShopId.set(shop.shopId, previous ? {
-          ...previous,
-          shopName: shop.shopName ?? previous.shopName,
-          brandExternalId: shop.brandExternalId ?? previous.brandExternalId,
-          brandName: shop.brandName ?? previous.brandName,
-          city: shop.city ?? previous.city,
-          address: shop.address ?? previous.address,
-        } : shop);
-        appShopIds.set(shop.appShopId, shop.shopId);
+        data = result.data;
+        break;
+      }
+      expectedTotal = appendInventoryPage(mappings, data, pageNo, PAGE_SIZE, expectedTotal);
+      if (expectedTotal > MAX_PAGES * PAGE_SIZE) throw new Error('El inventario supera el límite de páginas.');
+      for (const item of (data?.shop_list ?? data?.shops) as unknown[]) {
+        const shop = normalizeRemoteInventoryShop(item);
+        if (!shop) throw new Error(`Página ${pageNo} de DiDi con identificadores de tienda o marca incompatibles.`);
+        byShopId.set(shop.shopId, shop);
       }
       const progress = await this.prisma.applicationShopInventory.updateMany({
         where: {
           id: inventoryId,
           activeRunId: runId,
+          fetchStartedAt: startedAt,
           fetchStatus: ApplicationShopInventoryFetchStatus.running,
         },
         data: {
@@ -601,27 +614,24 @@ export class ApplicationShopInventoryService implements OnModuleInit {
         },
       });
       if (progress.count !== 1) throw new ConflictException('The inventory fetch lease was lost');
-      const totalPages = Number(data.total_page ?? Math.max(1, Math.ceil((expectedTotal ?? 0) / PAGE_SIZE)));
-      if (byShopId.size >= (expectedTotal ?? 0)
-        || rawShops.length < PAGE_SIZE
-        || (Number.isSafeInteger(totalPages) && pageNo >= totalPages)) break;
-      pageNo += 1;
+      if (byShopId.size === expectedTotal) {
+        // The snapshot has a unique app_shop_id constraint. Drop every side of a
+        // collision, including the first occurrence even if it was on an earlier page.
+        const shops = unambiguousShopMappings(mappings).map(({ shopId }) => byShopId.get(shopId)!);
+        if (expectedTotal && !shops.length) throw new Error('Todas las tiendas comparten App Shop ID con otras tiendas.');
+        return { shops, skipped: expectedTotal - shops.length };
+      }
     }
-    if (pageNo > MAX_PAGES) throw new Error(`${DIDI_LIST_BOUND_STORES_ENDPOINT} exceeded ${MAX_PAGES} pages`);
-    if (expectedTotal === null || byShopId.size !== expectedTotal) {
-      throw new Error(
-        `${DIDI_LIST_BOUND_STORES_ENDPOINT} returned ${byShopId.size} unique shops but reported ${expectedTotal ?? 'unknown'}`,
-      );
-    }
-    return [...byShopId.values()];
+    throw new Error('La consulta terminó sin obtener el inventario completo.');
   }
 
   private async enrichFromLocalCatalog(
     applicationId: string,
+    country: Country,
     remote: RemoteInventoryShop[],
   ): Promise<StoredInventoryShop[]> {
     const brands = await this.prisma.brand.findMany({
-      where: { applicationId, deletedAt: null },
+      where: { applicationId, country, deletedAt: null },
       select: { id: true, brandId: true, brandName: true },
     });
     const brandsByExternalId = new Map(brands.map(brand => [brand.brandId, brand]));
@@ -638,7 +648,7 @@ export class ApplicationShopInventoryService implements OnModuleInit {
         where: {
           shopId: { in: chunk },
           deletedAt: null,
-          brand: { applicationId, deletedAt: null },
+          brand: { applicationId, country, deletedAt: null },
         },
         select: {
           shopId: true,
@@ -652,20 +662,22 @@ export class ApplicationShopInventoryService implements OnModuleInit {
       matches.forEach(shop => localShops.set(shop.shopId, shop));
     }
     return remote.map(shop => {
-      const local = localShops.get(shop.shopId);
+      const candidate = localShops.get(shop.shopId);
+      const local = candidate?.appShopId === shop.appShopId ? candidate : undefined;
       const localBrandForRemote = shop.brandExternalId
         ? brandsByExternalId.get(shop.brandExternalId)
         : undefined;
-      const hasRemoteBrand = Boolean(shop.brandExternalId || shop.brandName);
+      // A name is not an identifier. Never borrow an ID for a remote name,
+      // or the former local brand's name for an unknown remote ID.
+      const fallback = !shop.brandExternalId && !shop.brandName ? local?.brand : undefined;
+      const verifiedName = !shop.brandName ? localBrandForRemote?.brandName : undefined;
       return {
         ...shop,
         shopName: shop.shopName ?? local?.name ?? null,
-        brandExternalId: shop.brandExternalId ?? local?.brand.brandId ?? null,
-        brandName: shop.brandName
-          ?? localBrandForRemote?.brandName
-          ?? local?.brand.brandName
-          ?? null,
-        brandSource: hasRemoteBrand ? 'remote' : local ? 'local' : null,
+        brandExternalId: shop.brandExternalId ?? fallback?.brandId ?? null,
+        brandName: shop.brandName ?? verifiedName ?? fallback?.brandName ?? null,
+        brandSource: fallback ? 'local' : verifiedName ? 'remote_id_local_name'
+          : shop.brandExternalId || shop.brandName ? 'remote' : null,
         city: shop.city ?? local?.city ?? null,
         address: shop.address ?? local?.address ?? null,
       };
@@ -675,11 +687,12 @@ export class ApplicationShopInventoryService implements OnModuleInit {
   private async assertApplicationActive(applicationId: string) {
     const application = await this.prisma.application.findUnique({
       where: { id: applicationId },
-      select: { deletedAt: true },
+      select: { deletedAt: true, appId: true, country: true },
     });
     if (!application || application.deletedAt) {
       throw new ConflictException('The Application was removed during the inventory fetch');
     }
+    return application;
   }
 
   private async requireInventory(id: string) {

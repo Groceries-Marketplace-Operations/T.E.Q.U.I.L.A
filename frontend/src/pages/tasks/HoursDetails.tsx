@@ -4,10 +4,47 @@ import { WeeklyReview, type WeeklyCell } from './WeeklyHours';
 
 type Period = {start:string; end:string; hours:string; sourceRow:number; source:'brand'|'exception'|'shop'};
 type Shop = {name:string|null; shopId:string; periods:Period[]; week?:WeeklyCell[]};
-export type Group = {weekly:boolean; brand:string; country:string; brandId:string; shops:Shop[]};
+type Coverage = {total:number; confirmed:number; pending:number; lastReadAt:string|null};
+export type Group = {weekly:boolean; brand:string; country:string; brandId:string; shops:Shop[]; coverage?:Coverage|null};
 
 const PAGE = 40;
 const countDays = (start:string,end:string) => (Date.parse(end || start)-Date.parse(start))/86400000+1;
+
+export function HoursCoverage({groups}:{groups:Group[]}) {
+  const {t,locale}=useHoursUi();
+  const brands=[...new Map(groups.map(group=>[group.brandId,group])).values()];
+  if (!brands.length || brands.every(group=>group.coverage===undefined)) return null;
+  if (brands.some(group=>!group.coverage)) {
+    return <aside className="hours-notice hp-warning" role="note">{t('Store verification data is unavailable. You can still review the hours.')}</aside>;
+  }
+  const rows=brands.map(group=>({...group.coverage!,brand:group.brand,brandId:group.brandId,country:group.country}));
+  const total=rows.reduce((n,row)=>n+row.total,0);
+  const confirmed=rows.reduce((n,row)=>n+row.confirmed,0);
+  const pending=total-confirmed;
+  const latest=rows.reduce((last,row)=>row.lastReadAt && row.lastReadAt>last ? row.lastReadAt : last,'');
+  const date=new Intl.DateTimeFormat(locale,{dateStyle:'medium',timeStyle:'short'});
+  const stamp=(value:string|null)=>value ? date.format(new Date(value)) : t('No checks yet');
+  const ratio=(value:number,count:number)=>t('{n} of {total}',{n:value,total:count});
+  return <aside className="hp-coverage" data-warning={!!pending} role="note">
+    <div className="hp-between">
+      <strong>{t('Store inventory coverage')}</strong>
+      <span>{t('Latest check (local time)')} · {stamp(latest)}</span>
+    </div>
+    <p>{t('Confirmed in the last 24 hours')} <b>{ratio(confirmed,total)}</b> · {t('Pending verification')} <b>{pending.toLocaleString(locale)}</b></p>
+    {!!pending && <p>{t('Review the selected stores before proceeding. Pending stores remain in the request.')}</p>}
+    {rows.length>1 && <details className="hours-reference">
+      <summary>{t('Review coverage by brand')}</summary>
+      <div className="hours-table"><table>
+        <thead><tr><th>{t('Brand')}</th><th>{t('Confirmed in the last 24 hours')}</th><th>{t('Pending verification')}</th>
+          <th>{t('Latest check (local time)')}</th></tr></thead>
+        <tbody>{rows.sort((a,b)=>b.pending-a.pending).map(row=><tr key={row.brandId}>
+          <td>{row.brand} ({row.country})</td><td>{ratio(row.confirmed,row.total)}</td>
+          <td>{row.pending.toLocaleString(locale)}</td><td>{stamp(row.lastReadAt)}</td>
+        </tr>)}</tbody>
+      </table></div>
+    </details>}
+  </aside>;
+}
 
 export function HoursDetails({preview}:{preview:{groups:Group[];merchant:boolean}}){
   const {t,lang,locale}=useHoursUi();

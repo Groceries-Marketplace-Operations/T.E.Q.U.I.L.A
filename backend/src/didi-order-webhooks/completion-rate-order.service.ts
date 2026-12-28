@@ -1,9 +1,10 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import { retryPoolWait } from '../prisma/pool-control';
 import { PrismaService } from '../prisma/prisma.service';
 import { resolveCancellationDetail } from './resolve-cancellation-detail';
+import { OrderCreationOutboxService } from './order-creation-outbox.service';
 import { CANCELLATION_STATUSES, FINISHED_STATUSES, ORDER_STATUSES, OrderStatus } from './order-status';
 
 export { BAD_CANCELLATIONS } from './resolve-cancellation-detail';
@@ -57,7 +58,30 @@ export function parseLifecycle(root: Record<string, any>, appId: string) {
 
 @Injectable()
 export class CompletionRateOrderService {
-  constructor(private readonly prisma: PrismaService, private readonly config: ConfigService) {}
+  private readonly logger = new Logger(CompletionRateOrderService.name);
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly config: ConfigService,
+    @Optional() private readonly creations?: OrderCreationOutboxService,
+  ) {}
+
+  async stageCreation(requestId: string, applicationId: string, appId: string,
+    root: Record<string, unknown>, auditShopId: string | null, autoAccept: boolean) {
+    const event = parseLifecycle(root, appId);
+    if (this.creations) {
+      try {
+        await this.creations.stage(requestId, applicationId, event, auditShopId, autoAccept);
+        return true;
+      } catch (error) {
+        if (error instanceof BadRequestException) throw error;
+        this.logger.warn('CR receipt unavailable; using the original idempotent lifecycle write');
+      }
+    }
+    // Mixed-version deployments and an unavailable receipt table keep the
+    // previous durability and identity checks. Never retry an external POST.
+    await this.record(applicationId, appId, root);
+    return false;
+  }
 
   async resolveAfterWebhook(application: { id: string; appId: string; appSecret: string }, root: Record<string, unknown>) {
     const data = root.data as Record<string, unknown>;
@@ -74,21 +98,22 @@ export class CompletionRateOrderService {
   async record(applicationId: string, appId: string, root: Record<string, unknown>) {
     const incoming = parseLifecycle(root, appId);
     const eligible = [...ORDER_STATUSES].filter(previous => canAdvanceLifecycle(previous, incoming.status));
-    const advance = Prisma.sql`EXCLUDED.event_time >= prior.event_time
+    const advance = Prisma.sql`EXCLUDED.status <> 100 AND EXCLUDED.event_time >= prior.event_time
       AND prior.status = ANY(${eligible}::integer[])`;
+    const original = Prisma.sql`VALUES
+        (gen_random_uuid(), ${applicationId}::uuid, ${incoming.orderId},
+         ${incoming.appShopId}, ${incoming.didiShopId}, ${incoming.status}::integer,
+         ${incoming.createdTime}::timestamptz, ${incoming.eventTime}::timestamptz,
+         ${incoming.terminalTime}::timestamptz, date_trunc('milliseconds', clock_timestamp()))`;
 
     // One statement, one connection. PostgreSQL checks the latest row under
     // the unique-key lock even when two events for the same order arrive together.
     // Keep updated_at at JS millisecond precision for exact cancellation claims.
-    const affected = await retryPoolWait(() => this.prisma.$executeRaw`
+    const write = (source: Prisma.Sql) => retryPoolWait(() => this.prisma.$executeRaw`
       INSERT INTO completion_rate_order AS prior
         (id, application_id, order_id, app_shop_id, didi_shop_id, status,
          created_time, event_time, terminal_time, updated_at)
-      VALUES
-        (gen_random_uuid(), ${applicationId}::uuid, ${incoming.orderId},
-         ${incoming.appShopId}, ${incoming.didiShopId}, ${incoming.status}::integer,
-         ${incoming.createdTime}::timestamptz, ${incoming.eventTime}::timestamptz,
-         ${incoming.terminalTime}::timestamptz, date_trunc('milliseconds', clock_timestamp()))
+      ${source}
       ON CONFLICT (application_id, order_id) DO UPDATE SET
         app_shop_id = COALESCE(prior.app_shop_id, EXCLUDED.app_shop_id),
         didi_shop_id = COALESCE(prior.didi_shop_id, EXCLUDED.didi_shop_id),
@@ -101,6 +126,16 @@ export class CompletionRateOrderService {
       WHERE prior.app_shop_id IS NULL OR EXCLUDED.app_shop_id IS NULL
          OR prior.app_shop_id = EXCLUDED.app_shop_id
     `, 1);
+    const withCreation = this.creations && root.type !== 'orderNew'
+      ? this.creations.lifecycleSource(applicationId, incoming) : null;
+    let affected: number;
+    try {
+      affected = await write(withCreation ?? original);
+    } catch (error) {
+      // PostgreSQL rejected the statement before execution: additive migration not installed yet.
+      if (!withCreation || (error as { meta?: { code?: string } })?.meta?.code !== '42P01') throw error;
+      affected = await write(original);
+    }
     if (affected === 0) throw new BadRequestException('Order shop does not match previous event');
   }
 }

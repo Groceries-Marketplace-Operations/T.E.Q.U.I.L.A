@@ -253,7 +253,7 @@ export interface ApplicationShopInventory {
 export interface ApplicationShopInventoryBrand {
   brandExternalId: string | null;
   brandName: string | null;
-  brandSource: 'remote' | 'local' | null;
+  brandSource: ApplicationShopInventoryShop['brandSource'] | 'mixed';
   shopCount: number;
 }
 
@@ -272,7 +272,7 @@ export interface ApplicationShopInventoryShop {
   shopName: string | null;
   brandExternalId: string | null;
   brandName: string | null;
-  brandSource: 'remote' | 'local' | null;
+  brandSource: 'remote' | 'local' | 'remote_id_local_name' | null;
   city: string | null;
   address: string | null;
   fetchedAt: string;

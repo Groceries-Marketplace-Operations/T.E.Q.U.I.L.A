@@ -732,6 +732,8 @@ export const autoTurnOffApi = {
 
 export const autoFetchApi = {
   listPools: (kind: 'stores' | 'menu') => client.get(`/integrations/auto-fetch/${kind}/pools`),
+  storeChecks: (id: string, brandId: string, signal: AbortSignal) =>
+    client.get(`/integrations/auto-fetch/pools/${id}/brands/${brandId}/checks`, { signal }),
   updatePool: (id: string, data: object) => client.patch(`/integrations/auto-fetch/pools/${id}`, data),
   runPool: (id: string) => client.post(`/integrations/auto-fetch/pools/${id}/run`),
   stopPool: (id: string) => client.post(`/integrations/auto-fetch/pools/${id}/stop`),

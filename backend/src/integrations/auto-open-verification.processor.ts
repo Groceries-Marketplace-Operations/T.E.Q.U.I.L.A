@@ -67,13 +67,13 @@ export class AutoOpenVerificationProcessor extends WorkerHost {
         return this.openings.limits.verify(app.appId, async (): Promise<OpeningEvidence> => {
           let token: string;
           try {
-            token = await getAuthToken(app.appId, secret, shop.appShopId, AbortSignal.timeout(30_000));
+            token = await getAuthToken(app.appId, secret, shop.appShopId, AbortSignal.timeout(30_000), { background: true });
             this.openings.limits.recordAuth(JSON.stringify([app.appId, shop.appShopId, shop.shopId]), false);
           } catch (error) {
             // Provider errors can contain credentials. Retain only the numeric code.
             return { outcome: 'unverified', reason: 'verify_auth', code: openingFailure(error, 'auth').code };
           }
-          return verifyOpening(shop, token);
+          return verifyOpening(shop, token, app.appId);
         });
       };
       const errors = serializedShopErrors(run.shopErrors) ?? [];

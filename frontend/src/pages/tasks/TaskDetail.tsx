@@ -8,6 +8,7 @@ import { tasksApi } from '../../api';
 import { useAuth } from '../../auth/AuthContext';
 import { useT, useLang } from '../../i18n';
 import { hoursLabel } from './hours-ui';
+import { partialTaskResult } from './partial-task-result';
 import type { Task, StepInstance, StepStatus, FormValue, Account } from '../../types';
 import TaskNote from '../../components/tasks/TaskNote';
 import TaskPriorityBadge from '../../components/tasks/TaskPriorityBadge';
@@ -558,6 +559,10 @@ export default function TaskDetail() {
   );
 
   const steps = [...(task.stepInstances ?? [])].sort((a, b) => (a.stepDefinition?.order ?? 0) - (b.stepDefinition?.order ?? 0));
+  const partialResults = steps.flatMap((step, index) => {
+    const result = partialTaskResult(step, task.taskType?.name);
+    return result ? [{ stepId: step.id, number: index + 1, result }] : [];
+  });
   const completedBrandResults = steps.flatMap(step => {
     const result = createBrandCompletionResult(step.result);
     return step.status === 'done' && isCreateBrandStep(task, step) && result
@@ -588,6 +593,31 @@ export default function TaskDetail() {
         </div>
 
         {err && !action && <div className="error-banner" style={{ marginBottom: 16 }}>{err}</div>}
+
+        {partialResults.map(({ stepId, number, result }) => (
+          <aside key={stepId} className="task-partial-result" role="status">
+            <AlertIcon />
+            <div>
+              <strong>{t('pages.taskDetail.partial', { step: String(number) })}</strong>
+              {result.kind === 'hours' ? <>
+                <p>{t('pages.taskDetail.partialHours', { failed: String(result.failed), total: String(result.total) })}</p>
+                {result.uncertain > 0 && <p><b>{t('pages.taskDetail.uncertainHours', { count: String(result.uncertain) })}</b></p>}
+                <p>{t('pages.taskDetail.verifyHours')}</p>
+                {!!result.rows.length && <details>
+                  <summary>{t('pages.taskDetail.failedRows')} · {result.rows.length}</summary>
+                  {!!result.uncertainRows.length && <p><b>{t('pages.taskDetail.uncertainRows')}</b> {result.uncertainRows.join(', ')}</p>}
+                  <p>{result.rows.join(', ')}</p>
+                </details>}
+              </> : <>
+                {result.exported !== undefined && <p>{t('pages.taskDetail.exportCounts', {
+                  exported: String(result.exported), stored: String(result.stored),
+                })}</p>}
+                {result.unverified > 0 && <p>{t('pages.taskDetail.unverifiedExport', { count: String(result.unverified) })}</p>}
+                {result.syncFailed && <p><b>{t('pages.taskDetail.incompleteSync')}</b></p>}
+              </>}
+            </div>
+          </aside>
+        ))}
 
         {steps.length > 1 && (
           <div className="card mb-4">
@@ -628,7 +658,9 @@ export default function TaskDetail() {
                     <td className="task-step-name">{typeLabel(s.stepDefinition?.name ?? '—')}</td>
                     <td className="text-muted text-sm">{s.stepDefinition?.executionType?.replace('_', ' ') ?? '—'}</td>
                     <td>{s.assignedTo?.name ?? <span className="text-muted">—</span>}</td>
-                    <td><StatusBadge status={s.status} /></td>
+                    <td>{partialResults.some(partial => partial.stepId === s.id)
+                      ? <span className="status s-partial_success">{t('pages.taskDetail.partialBadge')}</span>
+                      : <StatusBadge status={s.status} />}</td>
                     <td className="text-sm" style={{ whiteSpace: 'nowrap' }}>
                       {s.dueAt ? <span style={{ color: s.status !== 'done' && s.status !== 'failed'
                         && new Date(s.dueAt) < new Date() ? 'var(--red)' : 'var(--text-muted)' }}>

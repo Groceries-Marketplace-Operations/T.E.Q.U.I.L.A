@@ -7,6 +7,8 @@ import { intlLocaleForLang, useLang, useT } from '../../i18n';
 import type { Application, Brand } from '../../types';
 import { brandApplicationText } from './brandApplicationText';
 import { brandStoreFetchApi, type BrandStoreFetchStatus } from './brandStoreFetch';
+import { needsVerification } from '../integrations/storeFetchReview';
+import { applicationCounts, storeFetchText } from '../integrations/storeFetchText';
 import './brand-application.css';
 
 type Props = { brand: Brand; open: boolean; onClose: () => void; canFetch: boolean };
@@ -14,11 +16,6 @@ const pageSize = 5;
 const statusKey = (id: string, appId: string) => ['brand-store-fetch', id, appId];
 const busy = (job?: BrandStoreFetchStatus) => job?.status === 'queued' || job?.status === 'running';
 const conflict = (error: unknown) => (error as { response?: { status?: number } })?.response?.status === 409;
-
-function message(error: unknown) {
-  const text = (error as { response?: { data?: { message?: string | string[] } } })?.response?.data?.message;
-  return Array.isArray(text) ? text.join(', ') : text;
-}
 
 function LinkModal({ brand, canFetch, running, onClose, onSaved }: Omit<Props, 'open'> & {
   running: boolean; onSaved: (fetchId?: string) => void;
@@ -135,7 +132,7 @@ function LinkModal({ brand, canFetch, running, onClose, onSaved }: Omit<Props, '
         </label>
       </>}
       {running && <p className="brand-app-warning" role="status">{labels.running} {labels.background}</p>}
-      {save.isError && <p className="error-banner" role="alert">{message(save.error) || labels.saveError}</p>}
+      {save.isError && <p className="error-banner" role="alert">{labels.saveError}</p>}
     </fieldset>
   </Modal>;
 }
@@ -192,22 +189,29 @@ export default function BrandApplicationPanel({ brand, canFetch, open, onClose }
   }
 
   const show = canFetch && appId && (started || failedStart || job.isError || (status && status.status !== 'idle'));
-  const error = failedStart ? message(launch.error) : job.isError ? message(job.error) : failed ? status?.error : '';
-  const warning = !started && (failedStart || job.isError || failed || Boolean(result?.detailFailures || result?.inventoryMissing));
+  const text = storeFetchText[lang];
+  const partial = completed && result && needsVerification(result);
+  const counts = result && applicationCounts(result, text);
+  const warning = !started && (failedStart || job.isError || failed || partial || result?.inventoryMissing);
   const title = started ? labels.queued : failedStart ? labels.queueError : job.isError ? labels.statusError
     : failed ? labels.failed : status?.status === 'queued' ? labels.queued : running ? labels.running
-    : result?.inventoryMissing ? labels.noInventory : result?.totalShops === 0 ? labels.empty : labels.done;
+    : result?.inventoryMissing ? labels.noInventory : partial ? text.partial : result?.totalShops === 0 ? labels.empty : labels.done;
   return <>
     {show && <div className={'brand-fetch-notice' + (warning ? ' is-warning' : running ? ' is-running' : '')} role="status">
       <div>
         <strong>{title}</strong>
-        {running ? <span>{labels.background}</span> : error ? <span>{error}</span> : null}
+        {running && <span>{labels.background}</span>}
+        {stale && <span>{text.stale}</span>}
         {completed && result && !running && !failedStart && !job.isError && (result.inventoryMissing
-          ? <span>{labels.kept} · {result.totalShops}</span> : <span>
-          {result.source === 'local' ? labels.inventory : 'DiDi'} · {labels.created} {result.created} · {labels.updated} {result.updated}
-          {result.skipped > 0 && ' · ' + labels.skipped + ' ' + result.skipped}
-          {result.detailFailures > 0 && ' · ' + labels.failures + ' ' + result.detailFailures}
-        </span>)}
+          ? <span>{labels.kept} · {result.totalShops}</span> : <>
+            <span>{result.source === 'local' ? labels.inventory : 'DiDi'} · {text.stores} {result.totalShops}
+              {' · '}{labels.created} {result.created} · {labels.updated} {result.updated}
+              {result.skipped > 0 && ' · ' + labels.skipped + ' ' + result.skipped}
+            </span>
+            {!!result.missingLocal && <span>{text.pending} <b>{result.missingLocal}</b> · {text.kept}</span>}
+            {!!result.conflicts && <span>{text.conflicts} <b>{result.conflicts}</b> · {text.checkIds}</span>}
+            {counts && <span>{counts}</span>}
+          </>)}
       </div>
       {status?.updatedAt && !running && !failedStart && !job.isError && <time dateTime={status.updatedAt}>
         {new Date(status.updatedAt).toLocaleString(intlLocaleForLang(lang), { dateStyle: 'medium', timeStyle: 'short' })}
