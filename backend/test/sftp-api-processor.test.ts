@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { strict as assert } from 'node:assert';
 import { test, mock } from 'node:test';
 import SftpClient = require('ssh2-sftp-client');
+import didi = require('../src/queue/handlers/didi-food.util');
 import { SftpApiProcessor } from '../src/sftp-api/sftp-api.processor';
 import { workloadMiddleware } from '../src/prisma/prisma.service';
 import { decrypt, encrypt } from '../src/common/crypto.util';
@@ -17,6 +18,10 @@ function harness(mode: 'full' | 'delta', options: { fail?: boolean; reject?: boo
   const sftpApplication = { id: 'sftp', brandId: 'brand', brandLinks: [] as { brandId: string }[], rootPath: '/upload' as string | null, host: 'example.test', port: 22, username: 'test', password: encrypt('sftp-secret', key) };
   const connections: any[] = [];
   const requests: any[] = [];
+  const confirmations: { task_id: string; auth_token: string }[] = [];
+  const replies: Response[] = [];
+  const submissions: Response[] = [];
+  mock.method(didi, 'sleep', async () => {});
   const paths: { list: string[]; get: string[]; stat: string[] } = { list: [], get: [], stat: [] };
   const run = { id: 'run', ruleId: 'rule', mode, snapshot: rule, status: options.interrupted ? 'running' : 'pending' };
   const uploads: any[] = [];
@@ -38,10 +43,17 @@ function harness(mode: 'full' | 'delta', options: { fail?: boolean; reject?: boo
       return new Response(JSON.stringify({ errno: options.authFailShop === shop ? 1 : 0, data: { auth_token: 'private-token:' + shop } }));
     }
     const shop = JSON.parse(init.body).auth_token.split(':')[1];
+    if (new URL(_input).pathname === '/v3/item/item/getGroceryMenuTaskInfo') {
+      const body = JSON.parse(init.body);
+      confirmations.push(body);
+      assert.ok(uploads.find(u => u.shopId === shop && u.taskId === body.task_id && u.status === 'confirmation_pending'));
+      return replies.shift() ?? Response.json({ errno: 0, data: { status: 1, taskID: body.task_id } });
+    }
     assert.equal(uploads.at(-1).status, 'sending', 'audit must be durable before sending');
     posts.push(JSON.parse(init.body));
     if (options.fail || options.uncertainShop === shop) throw new Error('network interrupted');
-    return new Response(JSON.stringify({ errno: options.reject || options.rejectShop === shop ? 1 : 0, data: { taskID: '1234567890123456789', auth_token: 'private-token' } }), { status: 200 });
+    if (options.reject || options.rejectShop === shop) return Response.json({ errno: 1 });
+    return submissions.shift() ?? Response.json({ errno: 0, data: { taskID: String(1234567890123456789n + BigInt(posts.length - 1)), auth_token: 'private-token' } });
   });
   const prisma: any = {
     shop: { findMany: async ({ where }: any) => {
@@ -60,7 +72,7 @@ function harness(mode: 'full' | 'delta', options: { fail?: boolean; reject?: boo
       findMany: async ({ where }: any) => records.filter(r => r.ruleId === where.ruleId && (!where.fileName || where.fileName.in.includes(r.fileName))),
       createMany: async ({ data }: any) => { let count = 0; for (const value of data) { if (!records.some(r => r.ruleId === value.ruleId && r.fileName === value.fileName)) { records.push({ id: 'record-' + records.length, ...value }); count++; } } return { count }; },
       update: async ({ where, data }: any) => Object.assign(records.find(r => r.ruleId === where.ruleId_fileName.ruleId && r.fileName === where.ruleId_fileName.fileName), data),
-      updateMany: async ({ where, data }: any) => { const selected = records.filter(r => r.runId === where.runId && r.status === where.status); selected.forEach(r => Object.assign(r, data)); return { count: selected.length }; },
+      updateMany: async ({ where, data }: any) => { const selected = records.filter(r => Object.entries(where).every(([k, v]) => v instanceof Date ? v.getTime() === r[k]?.getTime() : r[k] === v)); selected.forEach(r => Object.assign(r, data)); return { count: selected.length }; },
     },
     sftpApiRule: { update: async ({ data }: any) => Object.assign(rule, data) },
     sftpApiUpload: {
@@ -73,7 +85,7 @@ function harness(mode: 'full' | 'delta', options: { fail?: boolean; reject?: boo
   };
   const limits: string[] = [];
   const processor = new SftpApiProcessor(prisma, { getOrThrow: () => key } as any, { acquire: async (app: string, shop: string, check: () => Promise<void>) => { await check(); limits.push(app + ':' + shop); return async () => { limits.push('cooldown'); }; } } as any);
-  return { processor, prisma, run, rule, uploads, posts, application, sftpApplication, connections, requests, paths, files, records, limits };
+  return { processor, prisma, run, rule, uploads, posts, application, sftpApplication, connections, requests, paths, files, records, limits, confirmations, replies, submissions };
 }
 
 function interruptedFiles() {
@@ -229,7 +241,7 @@ for (const mode of ['full', 'delta'] as const) {
       assert.deepEqual(h.paths.get, ['/upload/0043.csv']);
       assert.deepEqual(h.records.map(r => r.fileName), ['0043.csv']);
       assert.deepEqual(h.uploads.map(u => u.shopId), ['0043']);
-      assert.equal(h.requests.length, 2);
+      assert.equal(h.requests.length, mode === 'full' ? 3 : 2);
       assert.equal((h.run as any).filesSkipped, 1);
     } finally { mock.restoreAll(); }
   });
@@ -242,9 +254,9 @@ for (const mode of ['full', 'delta'] as const) {
     Object.assign(h.rule, { shopSource: 'column', mapping: { app_shop_id: 'A', app_item_id: 'B', upc: 'B', item_name: 'C', price: 'D', stock: 'E' } });
     try {
       await h.processor.process({ data: { runId: 'run' } } as any);
-      assert.equal(h.run.status, mode === 'full' ? 'accepted' : 'succeeded');
+      assert.equal(h.run.status, 'succeeded');
       assert.deepEqual(h.uploads.map(u => u.shopId), ['0043']);
-      assert.equal(h.requests.length, 2);
+      assert.equal(h.requests.length, mode === 'full' ? 3 : 2);
       assert.equal(h.records.find(r => r.fileName === 'other.csv').status, 'excluded');
       assert.match(h.records.find(r => r.fileName === 'mixed.csv').error, /^2 filas omitidas/);
     } finally { mock.restoreAll(); }
@@ -285,7 +297,7 @@ test('full processes more than 100 MiB with encrypted staging and cleans up afte
   });
   try {
     await h.processor.process({ data: { runId: 'run' } } as any);
-    assert.equal(h.run.status, 'accepted');
+    assert.equal(h.run.status, 'succeeded');
     assert.equal(h.posts.length, 6);
     assert.equal(stagedPaths.length, 6);
     assert.ok(h.records.every(record => record.status === 'processed'));
@@ -400,7 +412,7 @@ test('age filter includes its cutoff and excludes old, future and nonmatching fi
 });
 
 for (const mode of ['full', 'delta'] as const) {
-  test(`${mode}: same filename stays skipped even with changed content until its record is deleted`, async () => {
+  test(`${mode}: unchanged modification time skips the same name unless explicit reset`, async () => {
     const h = harness(mode);
     try {
       await h.processor.process({ data: { runId: 'run' } } as any);
@@ -419,13 +431,163 @@ for (const mode of ['full', 'delta'] as const) {
   });
 }
 
+
+test('full submits every store before polling the durable exact task IDs and only rechecks pending IDs', async () => {
+  const h = harness('full', { files: [{ name: '0043.csv' }, { name: '0044.csv' }] });
+  h.submissions.push(new Response('{"errno":0,"data":{"task_id" : 5764608000000000001}}'),
+    new Response('{"errno":0,"data":{"taskID":5764608000000000002}}'));
+  h.replies.push(Response.json({ errno: 0, data: { status: 3 } }),
+    Response.json({ errno: 0, data: { status: 1 } }), Response.json({ errno: 0, data: { status: 1 } }));
+  try {
+    await h.processor.process({ data: { runId: 'run' } } as any);
+    assert.equal(h.run.status, 'succeeded');
+    assert.equal(h.posts.length, 2);
+    assert.deepEqual(h.requests.filter(r => r.init?.method === 'POST').map(r => new URL(r.url).pathname.split('/').at(-1)),
+      ['uploadGrocery', 'uploadGrocery', 'getGroceryMenuTaskInfo', 'getGroceryMenuTaskInfo', 'getGroceryMenuTaskInfo']);
+    assert.deepEqual(h.confirmations, [
+      { auth_token: 'private-token:0043', task_id: '5764608000000000001' },
+      { auth_token: 'private-token:0044', task_id: '5764608000000000002' },
+      { auth_token: 'private-token:0043', task_id: '5764608000000000001' },
+    ]);
+    assert.deepEqual(h.uploads.map(u => u.response.taskConfirmation.polls), [2, 1]);
+    assert.ok(h.uploads.every(u => u.status === 'succeeded' && !JSON.stringify(u.response).includes('private-token')));
+  } finally { mock.restoreAll(); }
+});
+
+for (const [name, response, expected, marker] of [
+  ['terminal failure', { status: 2 }, 'failed', 'partial_failure'],
+  ['partial', { status: 5 }, 'partial_failure', 'partial_failure'],
+  ['reported issues', { status: 1, operationList: [{ failedList: [{ appItemID: '1' }] }] }, 'partial_failure', 'partial_failure'],
+  ['still processing', { status: 4 }, 'confirmation_pending', 'confirmation_pending'],
+  ['mismatched task', { taskID: '999', status: 1 }, 'unknown', 'needs_review'],
+  ['mismatched shop', { app_shop_id: '9999', status: 1 }, 'unknown', 'needs_review'],
+  ['nested success is not a task result', { operationList: [{ status: 1 }] }, 'unknown', 'needs_review'],
+] as const) {
+  test('full never moves or replays an unconfirmed file: ' + name, async () => {
+    const h = harness('full');
+    Object.assign(h.rule, { renameFile: true, renameRegex: '0043', renameReplacement: 'done' });
+    mock.method(SftpClient.prototype, 'exists', async () => false);
+    let renames = 0;
+    mock.method(SftpClient.prototype, 'rename', async () => { renames++; });
+    for (let i = 0; i < 3; i++) h.replies.push(Response.json({ errno: 0, data: response }));
+    try {
+      await h.processor.process({ data: { runId: 'run' } } as any);
+      assert.equal(h.run.status, expected === 'confirmation_pending' ? 'confirmation_pending' : 'partial_failure');
+      assert.equal(h.uploads[0].status, expected);
+      assert.equal(h.records[0].status, marker);
+      assert.equal(h.records.length, 1);
+      assert.equal(renames, 0);
+      assert.equal(h.confirmations.length, ['unknown', 'confirmation_pending'].includes(expected) ? 3 : 1);
+      if (marker !== 'partial_failure') {
+        h.files[0].modified += 1000;
+        h.files[0].buffer = Buffer.from('001234|New|||18||5||20');
+        h.run.status = 'pending';
+        await h.processor.process({ data: { runId: 'run' } } as any);
+        assert.equal(h.run.status, 'no_files');
+        assert.equal(h.paths.get.length, 1);
+      }
+      assert.equal(h.posts.length, 1);
+    } finally { mock.restoreAll(); }
+  });
+}
+
+test('full accepts an issued task as authoritative even after a conflicting response and checks only that ID', async () => {
+  const h = harness('full');
+  h.submissions.push(Response.json({ errno: 101, data: { taskId: '12345' } }, { status: 503 }));
+  h.replies.push(new Response('slow down', { status: 429 }), Response.json({ errno: 10102 }),
+    Response.json({ errno: 0, data: { status: 1, taskID: '12345' } }));
+  try {
+    await h.processor.process({ data: { runId: 'run' } } as any);
+    assert.equal(h.posts.length, 1);
+    assert.equal(h.uploads[0].status, 'succeeded');
+    assert.deepEqual(h.confirmations.map(c => c.task_id), ['12345', '12345', '12345']);
+    assert.equal(h.requests.filter(r => r.url.includes('/authtoken/get')).length, 2);
+  } finally { mock.restoreAll(); }
+});
+
+for (const task of [{}, { taskID: '0' }, { taskId: '345', task_id: '346' }]) {
+  test('full cannot be processed without a usable task ID: ' + JSON.stringify(task), async () => {
+    const h = harness('full');
+    h.submissions.push(Response.json({ errno: 0, data: task }));
+    try {
+      await h.processor.process({ data: { runId: 'run' } } as any);
+      assert.equal(h.posts.length, 1);
+      assert.equal(h.confirmations.length, 0);
+      assert.equal(h.uploads[0].status, 'unknown');
+      assert.equal(h.records[0].status, 'needs_review');
+      assert.equal(h.run.status, 'partial_failure');
+    } finally { mock.restoreAll(); }
+  });
+}
+
+for (const mode of ['full', 'delta'] as const) {
+  test(mode + ': a newer mtime triggers a fingerprint check, only changed content is uploaded once', async () => {
+    const h = harness(mode);
+    const run = async () => {
+      h.run.status = 'pending';
+      await h.processor.process({ data: { runId: 'run' } } as any);
+    };
+    try {
+      await run();
+      h.files[0].modified += 1000;
+      await run();
+      assert.equal(h.paths.get.length, 2);
+      assert.equal(h.run.status, 'no_files');
+      assert.equal(h.posts.length, 1);
+      await run();
+      assert.equal(h.paths.get.length, 2);
+      h.files[0].modified += 1000;
+      h.files[0].buffer = Buffer.from('001234|Queso|||18||8||20');
+      await run();
+      assert.equal(h.run.status, 'succeeded');
+      assert.equal(h.posts.length, 2);
+      assert.equal(h.records.length, 1);
+      assert.equal(h.records[0].fileHash, createHash('sha256').update(h.files[0].buffer).digest('hex'));
+      await run();
+      assert.equal(h.posts.length, 2);
+      assert.equal(h.confirmations.length, mode === 'full' ? 2 : 0);
+    } finally { mock.restoreAll(); }
+  });
+}
+
+test('old compacted marker with missing hash establishes a safe baseline before future replacements', async () => {
+  const h = harness('delta', { previous: true });
+  Object.assign(h.records[0], { fileHash: null, runId: null, modifiedAt: new Date(h.files[0].modified - 1000) });
+  try {
+    await h.processor.process({ data: { runId: 'run' } } as any);
+    assert.equal(h.run.status, 'no_files');
+    assert.equal(h.posts.length, 0);
+    assert.equal(h.records[0].fileHash, createHash('sha256').update(h.files[0].buffer).digest('hex'));
+    h.files[0].modified += 1000;
+    h.files[0].buffer = Buffer.from('001234|Queso|||18||8||20');
+    h.run.status = 'pending';
+    await h.processor.process({ data: { runId: 'run' } } as any);
+    assert.equal(h.posts.length, 1);
+  } finally { mock.restoreAll(); }
+});
+
+test('lost replacement claim cannot overwrite the previous marker or send', async () => {
+  const h = harness('delta');
+  try {
+    await h.processor.process({ data: { runId: 'run' } } as any);
+    const prior = { ...h.records[0] };
+    h.files[0].modified += 1000;
+    h.files[0].buffer = Buffer.from('001234|Queso|||18||8||20');
+    mock.method(h.prisma.sftpApiProcessedFile, 'updateMany', async () => ({ count: 0 }));
+    h.run.status = 'pending';
+    await h.processor.process({ data: { runId: 'run' } } as any);
+    assert.equal(h.posts.length, 1);
+    assert.deepEqual(h.records[0], prior);
+  } finally { mock.restoreAll(); }
+});
+
 test('invalid files are reported without preventing valid files from updating', async () => {
   const h = harness('full', { files: [{ name: '0043.csv', content: 'invalid' }, { name: '0044.csv' }] });
   try {
     await h.processor.process({ data: { runId: 'run' } } as any);
     assert.equal(h.run.status, 'partial_failure');
     assert.equal(h.records.find(r => r.fileName === '0043.csv').status, 'failed');
-    assert.ok(h.uploads.some(u => u.shopId === '0044' && u.status === 'accepted'));
+    assert.ok(h.uploads.some(u => u.shopId === '0044' && u.status === 'succeeded'));
   } finally { mock.restoreAll(); }
 });
 
@@ -470,7 +632,7 @@ test('full sends signed menu+stock and stores exact encrypted body and redacted 
   const h = harness('full');
   try {
     await h.processor.process({ data: { runId: 'run' } } as any);
-    assert.equal(h.run.status, 'accepted');
+    assert.equal(h.run.status, 'succeeded');
     assert.equal(h.posts[0].merge_policy, 1);
     assert.equal(h.posts[0].items[0].stock, 7);
     assert.deepEqual(JSON.parse(decrypt(h.uploads[0].encryptedBody, key)), h.posts[0]);
@@ -573,7 +735,7 @@ test('interrupted worker preserves schedules and file deduplication while new fi
     h.files.push({ ...h.files[0], name: '0044.csv' });
     h.run.status = 'pending';
     await h.processor.process({ data: { runId: 'run' } } as any);
-    assert.equal(h.run.status, 'accepted');
+    assert.equal(h.run.status, 'succeeded');
     assert.deepEqual(h.paths.get, ['/upload/0044.csv']);
     assert.equal(h.uploads.length, 1);
     assert.equal(h.uploads[0].shopId, '0044');
@@ -674,7 +836,7 @@ test('invalid encrypted credentials finish the run instead of leaving it running
 });
 
 
-for (const reject of [false, true]) test('renames only after all stores accept: reject=' + reject, async () => {
+for (const reject of [false, true]) test('renames only after all stores are confirmed: reject=' + reject, async () => {
   const h = harness('full', { reject, files: [{ name: 'DJ_PVP_DIDI_0043.csv' }] });
   Object.assign(h.rule, { renameFile: true, renameRegex: '^DJ_PVP_DIDI', renameReplacement: 'Procesed' });
   const renames: string[][] = [];
@@ -683,12 +845,12 @@ for (const reject of [false, true]) test('renames only after all stores accept: 
   mock.method(SftpClient.prototype, 'exists', async () => false);
   mock.method(SftpClient.prototype, 'rename', async (from: string, to: string) => {
     assert.equal(ended, false);
-    assert.equal(h.uploads[0].status, 'accepted');
+    assert.equal(h.uploads[0].status, 'succeeded');
     renames.push([from, to]);
   });
   try {
     await h.processor.process({ data: { runId: 'run' } } as any);
-    assert.equal(h.run.status, reject ? 'partial_failure' : 'accepted');
+    assert.equal(h.run.status, reject ? 'partial_failure' : 'succeeded');
     assert.equal(renames.length, reject ? 0 : 1);
     if (!reject) {
       assert.deepEqual(renames[0], ['/upload/DJ_PVP_DIDI_0043.csv', '/upload/Procesed_0043.csv']);
@@ -720,7 +882,7 @@ test('full sends valid products per shop and persists every invalid-item report'
   Object.assign(h.rule, { hasHeader: true, shopSource: 'column', mapping: { app_shop_id: 'A', app_item_id: 'B', upc: 'B', item_name: 'C', price: 'D', stock: 'E' } });
   try {
     await h.processor.process({ data: { runId: 'run' } } as any);
-    assert.equal(h.run.status, 'accepted');
+    assert.equal(h.run.status, 'succeeded');
     assert.equal(h.records[0].status, 'processed');
     assert.deepEqual(h.uploads.map(u => u.shopId), ['01', '03']);
     assert.deepEqual(h.posts.map(p => p.items.map((item: any) => item.app_item_id)), [['001', '003'], ['005']]);

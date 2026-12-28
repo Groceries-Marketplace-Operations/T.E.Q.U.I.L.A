@@ -54,6 +54,7 @@ export interface BrandShopSyncInput {
   appShopId: string;
   name?: string;
   city?: string;
+  address?: string;
   latitude?: string | number;
   longitude?: string | number;
   pickingModel?: ShopPickingModel;
@@ -336,6 +337,8 @@ export class HandlerProcessor extends WorkerHost {
             await lockShopDownloadScope(tx, brand, brand.application);
           }
           for (const shop of normalizedShops) {
+            const previous = existingByShopId.get(shop.shopId);
+            const moved = download && previous && previous.brandId !== brand.id;
             const saved = await tx.shop.upsert({
               where: { shopId: shop.shopId },
               create: {
@@ -344,6 +347,7 @@ export class HandlerProcessor extends WorkerHost {
                 brandId: brand.id,
                 name: shop.name || null,
                 city: shop.city || null,
+                ...(download && shop.address && { address: shop.address }),
                 latitude: shop.latitude === undefined || shop.latitude === '' ? null : String(shop.latitude),
                 longitude: shop.longitude === undefined || shop.longitude === '' ? null : String(shop.longitude),
                 pickingModel: shop.pickingModel,
@@ -354,12 +358,22 @@ export class HandlerProcessor extends WorkerHost {
               update: {
                 appShopId: shop.appShopId,
                 brandId: brand.id,
-                status: 'integrated',
+                // Reading a directory cannot establish a store's operational status.
+                ...(!download && { status: 'integrated' as const }),
                 deletedAt: null,
-                ...(shop.name !== undefined && { name: shop.name || null }),
-                ...(shop.city !== undefined && { city: shop.city || null }),
-                ...(shop.latitude !== undefined && shop.latitude !== '' && { latitude: String(shop.latitude) }),
-                ...(shop.longitude !== undefined && shop.longitude !== '' && { longitude: String(shop.longitude) }),
+                ...(moved && {
+                  menuSyncStatus: 'never',
+                  menuSyncedAt: null,
+                  menuSyncError: null,
+                  menuItemCount: 0,
+                }),
+                ...(shop.name !== undefined && (!download || shop.name.trim()) && { name: shop.name || null }),
+                ...(shop.city !== undefined && (!download || shop.city.trim()) && { city: shop.city || null }),
+                ...(download && shop.address?.trim() && { address: shop.address }),
+                ...(shop.latitude !== undefined && shop.latitude !== '' && (!download || String(shop.latitude).trim())
+                  && { latitude: String(shop.latitude) }),
+                ...(shop.longitude !== undefined && shop.longitude !== '' && (!download || String(shop.longitude).trim())
+                  && { longitude: String(shop.longitude) }),
                 ...(shop.pickingModel !== undefined && { pickingModel: shop.pickingModel }),
                 ...(shop.driverCashBlocked !== undefined && { driverCashBlocked: shop.driverCashBlocked }),
               },

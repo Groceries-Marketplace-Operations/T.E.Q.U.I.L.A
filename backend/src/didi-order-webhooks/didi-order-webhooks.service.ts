@@ -392,12 +392,28 @@ export class DidiOrderWebhooksService {
       if (webhookRoot.app_id !== undefined && requiredIntegerId(webhookRoot.app_id, 'app_id') !== application.appId) {
         throw new BadRequestException('Payload app_id does not match webhook application');
       }
-      const copy = await this.forwardCopy({
+      const copying = this.forwardCopy({
         applicationId: application.id, requestId: requestLog.id,
         ...forwardingMetadata(webhookRoot), rawBody,
       });
-      const payload = parseDidiOrderWebhookRoot(webhookRoot);
-      await this.completionOrders?.record(application.id, application.appId, webhookRoot);
+      let payload: DidiOrderWebhookPayload;
+      let staged = false;
+      try {
+        payload = parseDidiOrderWebhookRoot(webhookRoot);
+        if (this.completionOrders) {
+          staged = await this.completionOrders.stageCreation(
+            requestLog.id, application.id, application.appId, webhookRoot, payload.appShopId ?? null,
+            application.orderWebhookAutoAccept !== false,
+          );
+        }
+      } catch (error) {
+        // A locally invalid order may still be a valid copy for this application.
+        await copying;
+        throw error;
+      }
+      // Persist the encrypted copy concurrently with the local receipt. Keep
+      // the existing durability barrier; neither Redis nor the target is awaited.
+      const copy = await copying;
 
       // The switch applies to this reception only. In-flight accepted requests
       // keep their existing retry/budget semantics; OFF never consumes a confirmation slot.
@@ -418,16 +434,18 @@ export class DidiOrderWebhooksService {
         };
       }
       stage = 'shop_resolution';
-      await this.prisma.didiOrderWebhookRequest.update({
-        where: { id: requestLog.id },
-        data: {
-          stage,
-          appShopId: payload.appShopId ?? null,
-          didiShopId: payload.shopId ?? null,
-          orderId: payload.orderId,
-          type: payload.type,
-        },
-      });
+      if (!staged) {
+        await this.prisma.didiOrderWebhookRequest.update({
+          where: { id: requestLog.id },
+          data: {
+            stage,
+            appShopId: payload.appShopId ?? null,
+            didiShopId: payload.shopId ?? null,
+            orderId: payload.orderId,
+            type: payload.type,
+          },
+        });
+      }
       const secondDelayMs = application.orderWebhookSecondConfirmation === false
         ? null
         : (application.orderWebhookSecondDelaySeconds ?? DIDI_ORDER_WEBHOOK_SECOND_ACCEPTANCE_DELAY_MS / 1000) * 1000;

@@ -248,6 +248,49 @@ export class SpecialHoursService implements OnModuleInit, OnModuleDestroy {
       }));
   }
 
+  // Read-only hint for the preview and reviewer. Keep it outside prepare(),
+  // the signed fingerprint, validation, and the jobs sent to the workers.
+  async previewWithCoverage(plan: Awaited<ReturnType<SpecialHoursService['prepare']>>) {
+    const groups = this.previewGroups(plan);
+    type Coverage = { total: number; confirmed: number; pending: number; lastReadAt: Date | null };
+    const byBrand = new Map<string, Coverage>();
+    if (!plan.issues.length && groups.length) {
+      // Weekly and special rows can target the same store. Count it once,
+      // using only the exact authorized identifiers resolved from this file.
+      const targets = new Map<string, Record<string, string>>();
+      for (const part of plan.plans) {
+        for (const { brand, shops } of part.groups) {
+          for (const shop of shops) {
+            targets.set(shop.id, {
+              id: shop.id, shop: shop.shopId, code: shop.appShopId, brand: brand.id,
+              remote: brand.brandId, app: brand.application.id, client: brand.application.appId,
+            });
+          }
+        }
+      }
+      try {
+        const rows = await this.prisma.$queryRaw<Array<Omit<Coverage, 'pending'> & { remote: string }>>`
+          SELECT r.remote, COUNT(*)::int AS total, MAX(h.checked_at) AS "lastReadAt",
+            COUNT(*) FILTER (WHERE h.reason = 'confirmed'
+              AND h.confirmed_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours')::int AS confirmed
+          FROM jsonb_to_recordset(${JSON.stringify([...targets.values()])}::jsonb)
+            AS r(id uuid, shop text, code text, brand uuid, remote text, app uuid, client text)
+          LEFT JOIN store_fetch_check h ON h.shop_uuid = r.id AND h.shop_id = r.shop
+            AND h.app_shop_id = r.code AND h.brand_id = r.brand AND h.remote_brand = r.remote
+            AND h.application_id = r.app AND h.remote_app = r.client
+          GROUP BY r.remote
+        `;
+        for (const { remote, total, confirmed, lastReadAt } of rows) {
+          byBrand.set(remote, { total, confirmed, pending: total - confirmed, lastReadAt });
+        }
+      } catch {
+        // An unavailable observation table must never block a valid request.
+        byBrand.clear();
+      }
+    }
+    return groups.map(group => ({ ...group, coverage: byBrand.get(group.brandId) ?? null }));
+  }
+
   async preview(taskTypeId: string, user: JwtUser, file: Express.Multer.File, options: HoursSchedule = {}) {
     const plan = await this.prepare(taskTypeId,user,file,options);
     const groups=plan.plans.flatMap(p=>p.groups.map(g=>({...g,weekly:p.weekly})));
@@ -257,7 +300,7 @@ export class SpecialHoursService implements OnModuleInit, OnModuleDestroy {
       simulation:plan.simulation, scheduleAt:plan.scheduleAt, timeZone:plan.timeZone,
       merchant:plan.merchant, ignored:plan.ignored, skippedShops:plan.skippedShops, errors:plan.issues.length, issues:plan.issues.slice(0,100),
       confirmation: !plan.issues.length && groups.length && (plan.live || plan.simulation) ? nonce + '.' + this.sign(plan.fingerprint, nonce) : null,
-      groups:this.previewGroups(plan),
+      groups:await this.previewWithCoverage(plan),
     };
   }
 

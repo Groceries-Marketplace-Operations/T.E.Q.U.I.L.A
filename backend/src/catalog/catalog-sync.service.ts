@@ -1,4 +1,7 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
+import { StoreFreshnessService, Observation } from './store-freshness.service';
+import { deprioritizeJobs, pools } from '../prisma/pool-control';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import { decrypt } from '../common/crypto.util';
@@ -7,17 +10,9 @@ import { withAtomicShopMappingSync } from '../shops/shop-sync.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { downloadMenu } from '../integrations/auto-turn-off-api.util';
 import { storeEmergencyLiveWhere } from '../integrations/store-emergency-status';
-import {
-  BATCH_SIZE,
-  COOLDOWN_BATCH_MS,
-  COOLDOWN_RETRY_MS,
-  DIDI_BASE,
-  fetchShopIdMap,
-  fetchWithEndpointContext,
-  getAuthToken,
-  parseJsonKeepingIds,
-  sleep,
-} from '../queue/handlers/didi-food.util';
+import { fetchShopIdMap, getAuthToken } from '../queue/handlers/didi-food.util';
+import { readStoreDetails } from '../shops/read-store-details';
+import { inventoryCoordinate, planStoreUpdates } from '../shops/inventory-write-plan';
 
 export interface CatalogMenuItem {
   name: string;
@@ -37,20 +32,38 @@ interface CatalogShopDetail {
   longitude: string | null;
 }
 
-interface ApplicationShopDetails {
+interface ScanCounts {
+  rateLimited: number;
+  recovered: number;
+  authorizationFailures: number;
+  unverified: number;
+}
+
+interface ApplicationShopDetails extends ScanCounts {
+  observations: Map<string, Observation>;
+  startedAt: Date;
   details: CatalogShopDetail[];
   totalMappings: number;
   failures: number;
-  expiresAt: number;
 }
 
-export interface LinkedBrandStoresResult {
+// Owned by one job only. The processor visits brands in application order, so
+// retaining just the current application bounds memory and prevents stale reruns.
+export interface StoreFetchSession {
+  last?: { applicationId: string; appId: string; scan: ApplicationShopDetails };
+  failedList?: { applicationId: string; appId: string; message: string };
+}
+
+export interface LinkedBrandStoresResult extends Partial<ScanCounts> {
   source: 'didi' | 'local';
   totalShops: number;
   created: number;
   updated: number;
   skipped: number;
   detailFailures: number;
+  otherBrands?: number;
+  missingLocal?: number;
+  conflicts?: number;
   inventoryMissing?: true;
 }
 
@@ -149,11 +162,10 @@ export function selectMenuSampleShops<T extends { city: string | null; shopId: s
 
 @Injectable()
 export class CatalogSyncService {
-  private readonly applicationShopCache = new Map<string, ApplicationShopDetails>();
-
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
+    @Optional() private readonly freshness?: StoreFreshnessService,
   ) {}
 
   // One-off imports must not perform the scheduler's cross-brand reconciliation.
@@ -178,10 +190,7 @@ export class CatalogSyncService {
     const source = local ? 'local' : 'didi';
     const result = local
       ? await this.localBrandDetails(applicationId, brand.brandId)
-      : await this.fetchApplicationShopDetails(applicationId, app.appId, this.decryptSecret(app.appSecret), undefined, true);
-    if (result.totalMappings && result.failures === result.totalMappings) {
-      throw new Error('Could not fetch details for any shop in the application');
-    }
+      : await this.fetchApplicationShopDetails(applicationId, app.appId, this.decryptSecret(app.appSecret));
     const duplicateStores = duplicateKeys(result.details.map(shop => shop.shopId));
     const duplicateCodes = duplicateKeys(result.details.map(shop => shop.appShopId));
     const shops = result.details.filter(shop => shop.brandId && shop.brandId === brand.brandId
@@ -199,6 +208,26 @@ export class CatalogSyncService {
         return { source, totalShops, created: 0, updated: 0, skipped: 0, detailFailures: 0, inventoryMissing: true as const };
       }
       const saved = await this.saveLinkedStores(tx, brandId, shops);
+      if ('unverified' in result) {
+        const totalLocal = await tx.shop.count({
+          where: { brandId, deletedAt: null, brand: { applicationId, deletedAt: null } },
+        });
+        const conflicts = shops.length - saved.totalShops;
+        const otherBrands = result.details.length - shops.length;
+        if (this.freshness) {
+          const active = await tx.shop.findMany({
+            where: { brandId, deletedAt: null }, select: { shopId: true, appShopId: true },
+          });
+          await this.freshness.record(tx, { ...brand, application: app }, active, result.observations, result.startedAt);
+        }
+        return {
+          source, ...saved, skipped: otherBrands + conflicts, conflicts, otherBrands,
+          detailFailures: result.failures, unverified: result.unverified,
+          rateLimited: result.rateLimited, recovered: result.recovered,
+          authorizationFailures: result.authorizationFailures,
+          missingLocal: Math.max(0, totalLocal - saved.totalShops),
+        };
+      }
       return {
         source, ...saved, skipped: result.totalMappings - result.failures - saved.totalShops,
         detailFailures: result.failures,
@@ -219,13 +248,13 @@ export class CatalogSyncService {
     };
   }
 
-  private async saveLinkedStores(tx: Prisma.TransactionClient, brandId: string, shops: CatalogShopDetail[]) {
+  private async saveLinkedStores(tx: Prisma.TransactionClient, brandId: string, shops: CatalogShopDetail[], existingOnly = false) {
     const rows = shops.filter(shop => shop.shopId.trim() && shop.appShopId.trim());
     if (!rows.length) return { totalShops: 0, created: 0, updated: 0 };
 
     // Both the global shop_id and the (brand, app_shop_id) key are unique.
     // Races and soft-deleted IDs are harmless conflicts, never upsert targets.
-    const { count: created } = await tx.shop.createMany({
+    const { count: created } = existingOnly ? { count: 0 } : await tx.shop.createMany({
       data: rows.map(shop => ({ ...shop, brandId, status: 'integrated' as const })),
       skipDuplicates: true,
     });
@@ -251,14 +280,16 @@ export class CatalogSyncService {
     return { totalShops, created, updated };
   }
 
-  async syncBrandStores(brandId: string, ensureActive?: ContinuationCheck) {
+  async syncBrandStores(brandId: string, ensureActive?: ContinuationCheck, session?: StoreFetchSession) {
     await ensureActive?.();
     const brand = await this.prisma.brand.findUnique({
       where: { id: brandId },
-      include: { application: { select: { id: true, appId: true, appSecret: true } } },
+      include: { application: { select: { id: true, appId: true, appSecret: true, deletedAt: true, country: true } } },
     });
     if (!brand || brand.deletedAt) throw new NotFoundException('Brand not found');
-    if (!brand.application) throw new Error(`Brand ${brand.brandName} has no linked application`);
+    if (!brand.application || brand.application.deletedAt || brand.application.country !== brand.country) {
+      throw new Error('Brand has no valid linked application in this country');
+    }
 
     await this.assertApplicationHasNoLiveEmergency(brand.application.id);
     const appSecret = this.decryptSecret(brand.application.appSecret);
@@ -267,21 +298,23 @@ export class CatalogSyncService {
       brand.application.appId,
       appSecret,
       ensureActive,
+      session,
     );
     await ensureActive?.();
-    if (applicationShops.totalMappings > 0 && applicationShops.details.length === 0) {
-      throw new Error('Could not fetch details for any shop in the application');
-    }
 
     // A shared application can also return stores belonging to an unlinked
     // brand. Only a confirmed destination may move a store, never a source scan.
-    const shops = applicationShops.details.filter(shop => shop.brandId && shop.brandId === brand.brandId);
-    const unverified = applicationShops.details.filter(shop => !shop.brandId).length;
+    const shops = applicationShops.details.filter(shop => shop.brandId === brand.brandId);
     const app = brand.application;
+    const current = await this.prisma.shop.findMany({
+      where: { brandId },
+      select: { shopId: true, appShopId: true, deletedAt: true, name: true, address: true,
+        city: true, latitude: true, longitude: true },
+    });
+    const { batches, unchanged } = planStoreUpdates(shops, current);
     let updated = 0;
-    for (let offset = 0; offset < shops.length; offset += 100) {
+    for (const chunk of batches) {
       await ensureActive?.();
-      const chunk = shops.slice(offset, offset + 100);
       updated += await withAtomicShopMappingSync(this.prisma, brand.id, chunk, async ({
         tx, shops: verified, existingByShopId,
       }) => {
@@ -304,7 +337,7 @@ export class CatalogSyncService {
             },
             update: {
               appShopId: shop.appShopId,
-              name: shop.name,
+              name: shop.name ?? undefined,
               brandId: brand.id,
               city: shop.city ?? undefined,
               address: shop.address ?? undefined,
@@ -324,14 +357,36 @@ export class CatalogSyncService {
       });
     }
 
+    await ensureActive?.();
+    // A relink or concurrent reassignment must also invalidate no-op scans.
+    // Unseen local stores are retained and reported, never inferred as deleted.
+    const expected = new Map(shops.map(shop => [shop.shopId, shop.appShopId]));
+    const missingLocal = await this.prisma.$transaction(async tx => {
+      await lockShopDownloadScope(tx, brand, app);
+      await this.assertApplicationHasNoLiveEmergency(app.id, tx);
+      const active = await tx.shop.findMany({
+        where: { brandId, deletedAt: null }, select: { shopId: true, appShopId: true },
+      });
+      const matched = active.filter(row => expected.get(row.shopId) === row.appShopId).length;
+      if (matched !== expected.size) throw new ConflictException('Conflicting store identifiers after synchronization');
+      await this.freshness?.record(tx, { ...brand, application: app }, active, applicationShops.observations, applicationShops.startedAt);
+      return active.length - matched;
+    });
     return {
       brandId: brand.id,
       brandName: brand.brandName,
       totalShops: shops.length,
-      created: shops.length - updated,
+      created: shops.length - updated - unchanged,
+      unchanged,
       updated,
       applicationShops: applicationShops.totalMappings,
-      detailFailures: applicationShops.failures + unverified,
+      detailFailures: applicationShops.failures,
+      unverified: applicationShops.unverified,
+      otherBrands: applicationShops.details.length - shops.length,
+      rateLimited: applicationShops.rateLimited,
+      recovered: applicationShops.recovered,
+      authorizationFailures: applicationShops.authorizationFailures,
+      missingLocal,
     };
   }
 
@@ -451,6 +506,7 @@ export class CatalogSyncService {
     brandId: string,
     onProgress?: (completed: number, total: number, shopId: string) => Promise<void> | void,
     ensureActive?: ContinuationCheck,
+    inventoryIncomplete = false,
   ) {
     await ensureActive?.();
     const brand = await this.prisma.brand.findUnique({
@@ -495,7 +551,8 @@ export class CatalogSyncService {
     };
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
-    if (sampledShops.length > 0 && failures.length === 0) {
+    // A successful city sample cannot rule out a SKU exclusive to an unsampled store.
+    if (!inventoryIncomplete && sampledShops.length > 0 && sampledShops.length === brand.shops.length && failures.length === 0) {
       await ensureActive?.();
       await this.prisma.brandItem.deleteMany({
         where: { brandId: brand.id, lastSeenAt: { lt: syncStartedAt } },
@@ -558,86 +615,111 @@ export class CatalogSyncService {
     appId: string,
     appSecret: string,
     ensureActive?: ContinuationCheck,
-    linked = false,
+    session?: StoreFetchSession,
   ): Promise<ApplicationShopDetails> {
-    await ensureActive?.();
-    const cached = this.applicationShopCache.get(appId);
-    if (!linked && cached && cached.expiresAt > Date.now()) return cached;
-
-    const mappings = await fetchShopIdMap(appId, appSecret, undefined, linked ? { maxRateLimitRetries: 2 } : {});
-    const targets = unambiguousShopMappings(mappings);
-    const details: CatalogShopDetail[] = [];
-    let failures = linked ? 0 : mappings.size - targets.length;
-
-    for (let offset = 0; offset < targets.length; offset += BATCH_SIZE) {
+    const previous = session?.last;
+    if (previous?.applicationId === applicationId && previous.appId === appId) return previous.scan;
+    const failed = session?.failedList;
+    if (failed?.applicationId === applicationId && failed.appId === appId) throw new Error(failed.message);
+    const check = async () => {
       await ensureActive?.();
       await this.assertApplicationHasNoLiveEmergency(applicationId);
-      const batch = targets.slice(offset, offset + BATCH_SIZE);
-      const results = await Promise.allSettled(batch.map(shop => this.fetchShopDetail(
-        applicationId,
-        appId,
-        appSecret,
-        shop,
-        ensureActive,
-      )));
-      await ensureActive?.();
-      for (const result of results) {
-        if (result.status === 'fulfilled') details.push(result.value);
-        else failures++;
-      }
-      if (offset + BATCH_SIZE < targets.length) await sleep(COOLDOWN_BATCH_MS);
-    }
-
-    const result = {
-      details,
-      totalMappings: mappings.size,
-      failures,
-      expiresAt: Date.now() + 30 * 60_000,
     };
-    if (!linked) this.applicationShopCache.set(appId, result);
-    return result;
+    const startedAt = new Date();
+    let mappings: Map<string, string>;
+    try {
+      mappings = await fetchShopIdMap(appId, appSecret, undefined, {
+        strictInventory: true, maxRateLimitRetries: 2, beforePage: check,
+      });
+    } catch (error) {
+      // Only share directory failures, never a brand cancellation or emergency.
+      if (session && error instanceof Error && error.message.startsWith('POST /v1/shop/shop/list ')) {
+        session.failedList = { applicationId, appId, message: error.message };
+      }
+      throw error;
+    }
+    const scan = await this.inspectDirectory(appId, appSecret, mappings, startedAt, check);
+    await this.freshness?.application(applicationId, appId, startedAt, mappings.size, scan.failures);
+    if (session) session.last = { applicationId, appId, scan };
+    return scan;
   }
 
-  private async fetchShopDetail(
-    applicationId: string,
-    appId: string,
-    appSecret: string,
-    shop: { shopId: string; appShopId: string },
-    ensureActive?: ContinuationCheck,
-  ): Promise<CatalogShopDetail> {
-    let lastError = 'Unknown shop detail error';
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      try {
-        await ensureActive?.();
-        await this.assertApplicationHasNoLiveEmergency(applicationId);
-        const authToken = await getAuthToken(appId, appSecret, shop.appShopId);
-        const endpoint = 'GET /v1/shop/shop/detail';
-        const response = await fetchWithEndpointContext(
-          endpoint,
-          `${DIDI_BASE}/v1/shop/shop/detail?auth_token=${encodeURIComponent(authToken)}`,
-        );
-        const body = parseJsonKeepingIds(await response.text());
-        if (body.errno === 10005) throw new Error(`${endpoint} rate limited (errno=10005)`);
-        if (!response.ok || body.errno !== 0 || !body.data) {
-          throw new Error(`${endpoint} failed: ${body.errmsg ?? `HTTP ${response.status}`} (errno=${body.errno ?? 'unknown'})`);
-        }
-        const detail = body.data as Record<string, unknown>;
-        return {
-          shopId: shop.shopId,
-          appShopId: shop.appShopId,
-          brandId: verifiedShopBrand(shop, detail),
-          name: textValue(detail.name) || null,
-          city: inferShopCity(detail),
-          address: textValue(detail.addr ?? detail.announce ?? detail.poi_name) || null,
-          latitude: textValue(detail.lat) || null,
-          longitude: textValue(detail.lng) || null,
-        };
-      } catch (error) {
-        lastError = (error as Error).message;
-        if (attempt < 3) await sleep(COOLDOWN_RETRY_MS * attempt);
-      }
+  private async inspectDirectory(appId: string, appSecret: string, mappings: Map<string, string>,
+    startedAt: Date, check: ContinuationCheck): Promise<ApplicationShopDetails> {
+    const targets = unambiguousShopMappings(mappings);
+    const read = await readStoreDetails(appId, appSecret, targets, check);
+    const observations = new Map<string, Observation>();
+    for (const [shopId, appShopId] of mappings) {
+      observations.set(shopId, { shopId, appShopId, brandId: null, reason: 'mapping', at: startedAt });
     }
-    throw new Error(`${shop.shopId}: ${lastError}`);
+    for (const row of targets) {
+      observations.set(row.shopId, { ...row, brandId: null, reason: read.failuresById.get(row.shopId) ?? 'limited', at: new Date() });
+    }
+    const details: CatalogShopDetail[] = [];
+    for (const { shop, detail, checkedAt } of read.details) {
+      const brandId = verifiedShopBrand(shop, detail);
+      observations.set(shop.shopId, { ...shop, at: checkedAt, brandId, reason: brandId ? 'confirmed' : 'invalid' });
+      if (!brandId) continue;
+      details.push({
+        ...shop, brandId,
+        name: textValue(detail.name) || null,
+        city: inferShopCity(detail),
+        address: textValue(detail.addr ?? detail.poi_name) || null,
+        latitude: inventoryCoordinate(detail.lat, 90),
+        longitude: inventoryCoordinate(detail.lng, 180),
+      });
+    }
+    const failures = mappings.size - details.length;
+    const scan: ApplicationShopDetails = {
+      details, totalMappings: mappings.size, failures, observations, startedAt,
+      unverified: failures - read.failures, recovered: read.recovered, rateLimited: read.rateLimited,
+      authorizationFailures: read.authorizationFailures,
+    };
+    return scan;
+  }
+
+  private recovering = false;
+
+  @Cron('30 7,22,37,52 * * * *')
+  async recoverPending() {
+    const health = this.freshness;
+    if (!health || this.recovering || process.env.NODE_ENV !== 'production'
+        || process.env.SCHEDULED_JOBS_ENABLED === 'false' || deprioritizeJobs() || pools.jobs.pressured) return;
+    this.recovering = true;
+    try {
+      const pending = await health.pending();
+      for (const brandId of new Set(pending.map(row => row.brandId))) {
+        if (deprioritizeJobs() || pools.jobs.pressured) break;
+        const rows = pending.filter(row => row.brandId === brandId);
+        const brand = await this.prisma.brand.findUnique({
+          where: { id: brandId }, select: {id:true,brandId:true,country:true,deletedAt:true,
+            application: { select: {id:true, country:true, appId:true, appSecret:true, deletedAt:true} }},
+        });
+        const app = brand?.application;
+        if (!brand || !app || app.id !== rows[0].app || app.deletedAt || brand.deletedAt || app.country !== brand.country) continue;
+        const check = async () => {
+          if (deprioritizeJobs() || pools.jobs.pressured) throw new Error('Orders take priority');
+          await this.assertApplicationHasNoLiveEmergency(app.id);
+        };
+        try {
+          const scan = await this.inspectDirectory(app.appId, this.decryptSecret(app.appSecret),
+            new Map(rows.map(row => [row.shopId, row.appShopId])), new Date(), check);
+          await check();
+          await this.prisma.$transaction(async tx => {
+            await lockShopDownloadScope(tx, brand, app);
+            await this.assertApplicationHasNoLiveEmergency(app.id, tx);
+            const active = await health.stillPending(tx, rows, brand.brandId, app.appId);
+            if (!active.length) return;
+            const current = new Map(active.map(row => [row.shopId, row.appShopId]));
+            const verified = scan.details.filter(s => s.brandId === brand.brandId && current.get(s.shopId) === s.appShopId);
+            await this.saveLinkedStores(tx, brandId, verified, true);
+            await health.record(tx, { ...brand, application: app }, active, scan.observations, scan.startedAt, true);
+          });
+        } catch {
+          Logger.warn('Deferred a pending store check. No application-wide rerun.', 'CatalogSync');
+        }
+      }
+    } finally { this.recovering = false; }
   }
 
   private async assertApplicationHasNoLiveEmergency(applicationId: string, db: Pick<Prisma.TransactionClient, 'storeEmergency'> = this.prisma): Promise<void> {

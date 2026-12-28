@@ -1,3 +1,20 @@
+.task-partial-result {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 16px;
+  padding: 13px 16px;
+  color: var(--amber-text);
+  background: var(--amber-bg);
+  border: 1px solid var(--amber-border);
+  border-radius: 10px;
+  font-size: .8rem;
+  line-height: 1.5;
+}
+.task-partial-result > svg { flex: 0 0 18px; width: 18px; height: 18px; }
+.task-partial-result p { margin: 3px 0 0; }
+.task-partial-result details { max-height: 12rem; overflow: auto; margin-top: 5px; }
+.task-partial-result summary { cursor: pointer; font-weight: 700; }
+
 .task-steps-card {
   overflow: hidden;
   padding: 0;

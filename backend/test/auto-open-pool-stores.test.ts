@@ -110,7 +110,7 @@ test('pool summaries are disjoint, ignore deleted records, and give missing appl
     },
   );
   assert.deepEqual([...result.crProtectedShopIds], ['cr-shop']);
-  assert.deepEqual(captured.cr.where.status.in, ['pending', 'closing', 'closed', 'unknown']);
+  assert.deepEqual(captured.cr.where.status.in, ['pending', 'closing', 'closed', 'observed_closed', 'unknown', 'failed']);
   assert.deepEqual(captured.cr.where.operationalStart, { lte: FIXED_TIME });
   assert.deepEqual(captured.cr.where.blockedUntil, { gt: FIXED_TIME });
   assert.deepEqual(captured.cr.where.shop.brandId.in, ['brand-targeted', 'brand-included']);

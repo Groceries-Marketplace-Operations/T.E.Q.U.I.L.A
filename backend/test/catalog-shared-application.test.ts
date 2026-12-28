@@ -16,7 +16,8 @@ test('automatic fetch shares the directory but only syncs each confirmed destina
     $queryRaw: async () => [{ id: brand.id }],
     storeEmergency: { findFirst: async () => null },
     shop: {
-      findMany: async () => [],
+      findMany: async ({ where }: { where: { brandId?: string } }) =>
+        where.brandId ? [{ shopId: where.brandId === brand.id ? '1' : '2', appShopId: where.brandId === brand.id ? '000' : '001' }] : [],
       upsert: async ({ create }: { create: typeof shop & { brandId: string } }) => {
         writes.push([create.shopId, create.brandId]);
       },
@@ -24,6 +25,7 @@ test('automatic fetch shares the directory but only syncs each confirmed destina
   };
   const db = {
     brand: { findUnique: async ({ where }: { where: { id: string } }) => where.id === brand.id ? brand : other },
+    shop: { findMany: async () => [] },
     storeEmergency: tx.storeEmergency,
     $transaction: async (fn: (client: typeof tx) => Promise<number>) => fn(tx),
   };
@@ -49,13 +51,19 @@ test('automatic fetch shares the directory but only syncs each confirmed destina
       default: throw new Error('Unexpected API call');
     }
   });
+  const session = {};
   for (const target of [brand, other]) {
-    const result = await catalog.syncBrandStores(target.id);
+    const result = await catalog.syncBrandStores(target.id, undefined, session);
     assert.equal(result.totalShops, 1);
     assert.equal(result.detailFailures, 4);
+    assert.equal(result.unverified, 4);
+    assert.equal(result.otherBrands, 2);
+    assert.equal(result.missingLocal, 0);
   }
   assert.deepEqual(writes, [['1', brand.id], ['2', other.id]]);
   assert.equal(pages, 1);
+  await catalog.syncBrandStores(brand.id, undefined, {});
+  assert.equal(pages, 2, 'a new job must reload even within 30 minutes');
 });
 
 test('export persistence rejects unverified shops and a link changed during download', async () => {

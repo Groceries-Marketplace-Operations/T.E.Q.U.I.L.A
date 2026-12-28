@@ -4,24 +4,13 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import Topbar from '../../components/layout/Topbar';
 import StatusBadge from '../../components/ui/StatusBadge';
 import { autoFetchApi } from '../../api';
+import { intlLocaleForLang, useLang } from '../../i18n';
+import { fetchIssue, poolFreshness, reviewStores, type FetchExecution, type FetchLog, type StoreFreshness } from './storeFetchReview';
+import StoreCheckDetails from './StoreCheckDetails';
+import { applicationCounts, storeFetchText } from './storeFetchText';
 import './auto-fetch.css';
 
 type FetchKind = 'stores' | 'menu';
-
-interface FetchExecution {
-  id: string;
-  status: string;
-  trigger: string;
-  totalBrands: number;
-  brandsSucceeded: number;
-  totalShops: number;
-  totalItems: number;
-  progressPercent: number;
-  currentBrand?: string;
-  errorMessage?: string;
-  createdAt: string;
-  finishedAt?: string;
-}
 
 interface FetchBrand {
   id: string;
@@ -30,6 +19,7 @@ interface FetchBrand {
   kaType: 'KA' | 'CKA';
   active: boolean;
   manuallyIncluded: boolean;
+  freshness?: StoreFreshness;
   _count: { shops: number; items: number };
 }
 
@@ -87,24 +77,18 @@ function nextAvailableTime(times: string[]) {
   return null;
 }
 
-function apiError(error: unknown) {
-  const response = error as { response?: { data?: { message?: string | string[] } } };
-  const message = response.response?.data?.message;
-  return Array.isArray(message) ? message.join(', ') : message ?? 'No se pudo completar la acción';
-}
-
-function formatDateTime(value: string | undefined, timezone: string) {
+function formatDateTime(value: string | undefined, timezone: string, locale = 'es-MX') {
   if (!value) return 'Sin ejecuciones registradas';
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return 'Fecha no disponible';
   try {
-    return new Intl.DateTimeFormat('es-MX', {
+    return new Intl.DateTimeFormat(locale, {
       dateStyle: 'medium',
       timeStyle: 'short',
       timeZone: timezone,
     }).format(date);
   } catch {
-    return date.toLocaleString('es-MX');
+    return date.toLocaleString(locale);
   }
 }
 
@@ -115,22 +99,83 @@ function nextRunLabel(pool: FetchPool) {
   return `Próxima: ${formatDateTime(pool.nextRunAt, pool.timezone)}`;
 }
 
-function triggerLabel(trigger: string) {
-  if (trigger === 'manual_brand') return 'Ejecución manual de marca';
-  if (trigger === 'manual_pool') return 'Ejecución manual de país';
-  if (trigger === 'scheduled') return 'Ejecución programada';
-  return trigger.replaceAll('_', ' ');
+function triggerLabel(trigger: string, labels: typeof storeFetchText.es) {
+  if (trigger === 'manual_brand') return labels.brand;
+  if (trigger === 'manual_pool' || trigger === 'manual') return labels.country;
+  if (trigger === 'scheduled') return labels.scheduled;
+  return labels.unscheduled;
 }
 
 function poolBrands(pool: FetchPool) {
   return [...pool.kaBrands, ...pool.ckaBrands];
 }
 
+function Freshness({ counts }: { counts: Omit<StoreFreshness, 'lastFull'> | null }) {
+  const { lang } = useLang();
+  const labels = storeFetchText[lang];
+  const locale = intlLocaleForLang(lang);
+  return counts ? <div className="auto-check-counts">
+    <span className="auto-check-state is-verified">{labels.verified} <b>{counts.verified.toLocaleString(locale)}</b></span>
+    <span className="auto-check-state is-stale">{labels.older} <b>{counts.stale.toLocaleString(locale)}</b></span>
+    <span className="auto-check-state is-pending">{labels.awaiting} <b>{counts.pending.toLocaleString(locale)}</b></span>
+  </div> : <span className="auto-fetch-coverage">{labels.noData}</span>;
+}
+
+function StoreReport({ review, brands, onInspect }: {
+  review: Pick<ReturnType<typeof reviewStores>, 'issues' | 'notices'>;
+  brands: FetchBrand[];
+  onInspect: (brand: FetchBrand) => void;
+}) {
+  const { lang } = useLang();
+  const labels = storeFetchText[lang];
+  const byId = new Map(brands.map(brand => [brand.id, brand]));
+  function rows(logs: FetchLog[]) {
+    return <ul>{logs.map(log => {
+      const brand = byId.get(log.brandId);
+      const counts = applicationCounts(log, labels);
+      const category = fetchIssue(log.error);
+      return <li key={log.brandId}>
+        <div>
+          <strong>{log.brandName}</strong>
+          {log.success && <span>{labels.stores} {log.shops.toLocaleString(intlLocaleForLang(lang))}</span>}
+          {!!log.missingLocal && <p>{labels.pending} <b>{log.missingLocal}</b></p>}
+          {!!log.conflicts && <p>{labels.conflicts} <b>{log.conflicts}</b> · {labels.checkIds}</p>}
+          {counts && <p>{counts}</p>}
+          {(!log.success || (log.error && !counts && !log.missingLocal && !log.conflicts) || category === 'emergency')
+            && <p>{labels[category]}</p>}
+        </div>
+        {brand && <button className="btn btn-ghost btn-sm" onClick={() => onInspect(brand)}>
+          {labels.inspect}
+        </button>}
+      </li>;
+    })}</ul>;
+  }
+  return <>
+    {!!review.issues.length && <details className="auto-fetch-report has-issues">
+      <summary>{labels.review} · {review.issues.length}</summary>
+      {review.issues.some(log => Boolean(log.missingLocal)) && <p>{labels.kept}</p>}
+      <p>{labels.scope}</p>
+      {rows(review.issues)}
+    </details>}
+    {!!review.notices.length && <details className="auto-fetch-report">
+      <summary>{labels.retries} · {review.notices.length}</summary>
+      <p>{labels.scope}</p>
+      {rows(review.notices)}
+    </details>}
+  </>;
+}
+
 export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
   const qc = useQueryClient();
+  const { lang } = useLang();
+  const labels = storeFetchText[lang];
+  const locale = intlLocaleForLang(lang);
+  const stores = kind === 'stores';
   const [expanded, setExpanded] = useState<string>('');
   const [ckaSelection, setCkaSelection] = useState<Record<string, string>>({});
   const [brandSearch, setBrandSearch] = useState<Record<string, string>>({});
+  const [onlyPending, setOnlyPending] = useState<Record<string, boolean>>({});
+  const [detail, setDetail] = useState<{ poolId: string; brandId: string; brandName: string; timezone: string }>();
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const title = kind === 'stores' ? 'Auto Stores Fetch' : 'Auto Menu Fetch';
@@ -138,7 +183,7 @@ export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
     ? 'Mantén actualizado el inventario de tiendas, ubicación y datos operativos de cada marca.'
     : 'Construye y refresca el catálogo global de UPC y appItemId que consumen las automatizaciones.';
 
-  const { data: pools = [], isLoading } = useQuery<FetchPool[]>({
+  const { data: pools = [], isLoading, isError, refetch } = useQuery<FetchPool[]>({
     queryKey: ['auto-fetch', kind],
     queryFn: () => autoFetchApi.listPools(kind).then(response => response.data),
     refetchInterval: query => {
@@ -153,9 +198,9 @@ export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
       setNotice('Cambio aplicado correctamente.');
       qc.invalidateQueries({ queryKey: ['auto-fetch', kind] });
     },
-    onError: (err: unknown) => {
+    onError: () => {
       setNotice('');
-      setError(apiError(err));
+      setError(labels.actionError);
     },
   });
 
@@ -166,20 +211,35 @@ export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
   const totalItems = allBrands.reduce((sum, brand) => sum + brand._count.items, 0);
   const runningPools = pools.filter(pool => RUNNING_STATUSES.includes(pool.executions[0]?.status ?? '')).length;
   const failedPools = pools.filter(pool => pool.executions[0]?.status === 'failed').length;
+  const reviews = new Map(pools.map(pool => [pool.id, reviewStores(stores ? pool.executions : [])]));
+  const attention = pools.filter(pool => reviews.get(pool.id)?.warning || reviews.get(pool.id)?.priorCountry);
+
+  function inspectBrand(poolId: string, brand: FetchBrand) {
+    setExpanded(poolId);
+    setOnlyPending(current => ({ ...current, [poolId]: false }));
+    setBrandSearch(current => ({ ...current, [poolId]: brand.brandId }));
+    requestAnimationFrame(() => {
+      const search = document.getElementById('auto-fetch-search-' + poolId);
+      search?.scrollIntoView({ block: 'center' });
+      search?.focus({ preventScroll: true });
+    });
+  }
 
   const brandTable = (pool: FetchPool, brands: FetchBrand[], running: boolean, isCka: boolean) => {
     const query = (brandSearch[pool.id] ?? '').trim().toLocaleLowerCase();
-    const visibleBrands = brands.filter(brand => !query
-      || `${brand.brandName} ${brand.brandId}`.toLocaleLowerCase().includes(query));
+    const pending = stores && onlyPending[pool.id];
+    const visibleBrands = brands.filter(brand => (!pending || !!brand.freshness?.pending)
+      && (!query || `${brand.brandName} ${brand.brandId}`.toLocaleLowerCase().includes(query)));
 
     if (visibleBrands.length === 0) {
-      return <div className="auto-fetch-brand-empty">{query ? 'No hay marcas que coincidan con la búsqueda.' : 'No hay marcas en este grupo.'}</div>;
+      return <div className="auto-fetch-brand-empty">{query || pending ? 'No hay marcas que coincidan con la búsqueda.' : 'No hay marcas en este grupo.'}</div>;
     }
 
     return (
       <div className="table-wrap auto-fetch-brand-table">
         <table>
-          <thead><tr><th>Marca {isCka ? 'CKA' : 'KA'}</th><th>Brand ID</th><th>Cobertura</th><th>Programación</th><th>Acciones</th></tr></thead>
+          <thead><tr><th>Marca {isCka ? 'CKA' : 'KA'}</th><th>Brand ID</th><th>Cobertura</th>
+            {stores && <th>{labels.freshness}</th>}<th>Programación</th><th>Acciones</th></tr></thead>
           <tbody>{visibleBrands.map(brand => <tr key={brand.id}>
             <td><strong>{brand.brandName}</strong></td>
             <td className="td-mono">{brand.brandId}</td>
@@ -187,9 +247,18 @@ export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
               <span className="auto-fetch-coverage"><strong>{brand._count.shops.toLocaleString()}</strong> tiendas</span>
               {kind === 'menu' && <span className="auto-fetch-coverage"><strong>{brand._count.items.toLocaleString()}</strong> ítems</span>}
             </td>
+            {stores && <td>
+              <Freshness counts={brand.freshness ?? null} />
+              {brand.freshness && <span className="auto-fetch-coverage">{labels.lastFull} · {brand.freshness.lastFull
+                ? formatDateTime(brand.freshness.lastFull, pool.timezone, locale) : '—'}</span>}
+            </td>}
             <td><StatusBadge status={brand.active ? 'active' : 'inactive'} /></td>
             <td>
               <div className="auto-fetch-row-actions">
+                {stores && brand.freshness && <button className="btn btn-ghost btn-sm"
+                  onClick={() => setDetail({ poolId: pool.id, brandId: brand.id, brandName: brand.brandName, timezone: pool.timezone })}>
+                  {labels.seeStores}
+                </button>}
                 <button className="btn btn-ghost btn-sm" disabled={action.isPending}
                   onClick={() => action.mutate(() => autoFetchApi.updateBrand(pool.id, brand.id, !brand.active))}>
                   {brand.active ? 'Pausar' : 'Reanudar'}
@@ -235,7 +304,7 @@ export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
           <article className="auto-fetch-stat">
             <span>Países activos</span>
             <strong>{activePools}<small> / {pools.length}</small></strong>
-            <p>{activePools === pools.length && pools.length > 0 ? 'Cobertura completa' : 'Revisa los países pausados'}</p>
+            <p>{activePools === pools.length && pools.length > 0 ? 'Programación activa en todos los países' : 'Revisa los países pausados'}</p>
           </article>
           <article className="auto-fetch-stat">
             <span>Marcas habilitadas</span>
@@ -243,15 +312,22 @@ export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
             <p>KA automáticas + CKA manuales</p>
           </article>
           <article className="auto-fetch-stat">
-            <span>{kind === 'stores' ? 'Tiendas cubiertas' : 'Catálogo disponible'}</span>
+            <span>{stores ? labels.local : 'Catálogo disponible'}</span>
             <strong>{(kind === 'stores' ? totalShops : totalItems).toLocaleString()}</strong>
-            <p>{kind === 'stores' ? 'Tiendas entre todos los pools' : `${totalShops.toLocaleString()} tiendas de referencia`}</p>
+            <p>{stores ? labels.registered : `${totalShops.toLocaleString()} tiendas de referencia`}</p>
           </article>
-          <article className={`auto-fetch-stat ${runningPools ? 'is-running' : failedPools ? 'has-issues' : ''}`}>
+          {stores ? <article className={`auto-fetch-stat ${attention.length ? 'has-issues' : runningPools ? 'is-running' : ''}`}>
+            <span>{labels.operational}</span>
+            <strong>{runningPools ? `${labels.running} · ${runningPools}` : labels.idle}</strong>
+            {!!attention.length && <p className="auto-fetch-attention">{labels.check}
+              {attention.map(pool => <a href={'#auto-fetch-' + pool.country} key={pool.id}>{pool.country}</a>)}
+            </p>}
+            {!!runningPools && <p>{labels.refresh}</p>}
+          </article> : <article className={`auto-fetch-stat ${runningPools ? 'is-running' : failedPools ? 'has-issues' : ''}`}>
             <span>Estado operativo</span>
             <strong>{runningPools ? `${runningPools} en curso` : failedPools ? `${failedPools} con error` : 'En espera'}</strong>
             <p>{runningPools ? 'Actualización automática cada 4 s' : failedPools ? 'Revisa la última ejecución' : 'Sin ejecuciones activas'}</p>
-          </article>
+          </article>}
         </section>
 
         <aside className="auto-fetch-guide">
@@ -268,7 +344,10 @@ export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
         {notice && <div className="auto-fetch-feedback is-success">{notice}<button aria-label="Cerrar confirmación" onClick={() => setNotice('')}>×</button></div>}
         {error && <div className="auto-fetch-feedback is-error">{error}<button aria-label="Cerrar error" onClick={() => setError('')}>×</button></div>}
         {isLoading && <div className="auto-fetch-loading">Cargando configuración por país…</div>}
-        {!isLoading && pools.length === 0 && <div className="auto-fetch-empty">
+        {isError && <div role="alert" className="auto-fetch-feedback is-error">{labels.loadError}
+          <button onClick={() => void refetch()}>{labels.retry}</button>
+        </div>}
+        {!isLoading && !isError && pools.length === 0 && <div className="auto-fetch-empty">
           <AutomationIcon kind={kind} />
           <h2>No hay países configurados</h2>
           <p>Los pools aparecerán aquí cuando exista una configuración para esta automatización.</p>
@@ -277,6 +356,9 @@ export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
         <div className="auto-fetch-pools">
           {pools.map(pool => {
             const latest = pool.executions[0];
+            const review = reviews.get(pool.id)!;
+            const prior = review.priorCountry;
+            const completeAt = review.complete?.finishedAt;
             const running = !!latest && RUNNING_STATUSES.includes(latest.status);
             const time = `${String(pool.executionHour).padStart(2, '0')}:${String(pool.executionMinute).padStart(2, '0')}`;
             const executionTimes = pool.executionTimes?.length ? pool.executionTimes : [time];
@@ -288,7 +370,7 @@ export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
             const progress = Math.min(100, Math.max(0, latest?.progressPercent ?? 0));
 
             return (
-              <section className={`auto-fetch-pool ${pool.active ? '' : 'is-paused'}`} key={pool.id}>
+              <section id={'auto-fetch-' + pool.country} className={`auto-fetch-pool ${pool.active ? '' : 'is-paused'}`} key={pool.id}>
                 <header className="auto-fetch-pool-header">
                   <div className="auto-fetch-country">
                     <span className="auto-fetch-country-code">{pool.country}</span>
@@ -318,15 +400,26 @@ export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
                 <div className="auto-fetch-pool-metrics">
                   <div><span>Marcas</span><strong>{managedBrands.length}</strong><small>{pool.kaBrands.length} KA · {pool.ckaBrands.length} CKA</small></div>
                   <div><span>Habilitadas</span><strong>{poolActiveBrands}</strong><small>{managedBrands.length - poolActiveBrands} pausadas</small></div>
-                  <div><span>Tiendas</span><strong>{poolShops.toLocaleString()}</strong><small>cobertura registrada</small></div>
+                  <div><span>{stores ? labels.local : 'Tiendas'}</span><strong>{poolShops.toLocaleString()}</strong>
+                    {!stores && <small>cobertura registrada</small>}</div>
+                  {stores && <div className="auto-fetch-freshness">
+                    <span>{labels.countryUpdate}</span>
+                    {completeAt ? <strong><time dateTime={completeAt}>{formatDateTime(completeAt, pool.timezone, locale)}</time></strong>
+                      : <p>{labels.noUpdate}</p>}
+                  </div>}
                   {kind === 'menu' && <div><span>Ítems únicos</span><strong>{poolItems.toLocaleString()}</strong><small>catálogo consolidado</small></div>}
                 </div>
+
+                {stores && <div className="auto-check-summary">
+                  <strong>{labels.freshness}</strong>
+                  <Freshness counts={poolFreshness(managedBrands)} />
+                </div>}
 
                 <div className="auto-fetch-schedule">
                   <div className="auto-fetch-schedule-copy">
                     <span>Programación</span>
                     <strong>{nextRunLabel(pool)}</strong>
-                    <small>Última ejecución: {formatDateTime(pool.lastRunAt, pool.timezone)}</small>
+                    {!stores && <small>Última ejecución: {formatDateTime(pool.lastRunAt, pool.timezone)}</small>}
                   </div>
                   <div className="auto-fetch-schedule-editor">
                     {kind === 'menu' ? <>
@@ -367,26 +460,37 @@ export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
                   </div>
                 </div>
 
-                {latest && <div className={`auto-fetch-execution ${running ? 'is-running' : ''} ${latest.status === 'failed' ? 'has-error' : ''}`}>
+                {latest && <div key={latest.id} className={`auto-fetch-execution ${running ? 'is-running' : ''} ${latest.status === 'failed' ? 'has-error' : review.warning ? 'has-warning' : ''}`}>
                   <div className="auto-fetch-execution-head">
                     <div>
-                      <span>Última ejecución</span>
-                      <strong><StatusBadge status={latest.status} /> {latest.currentBrand || triggerLabel(latest.trigger)}</strong>
+                      <span>{labels.latest}</span>
+                      <strong>{latest.status === 'partial_success' || (review.warning && latest.status === 'done')
+                        ? <span className="status s-partial_success">{labels.partial}</span>
+                        : <StatusBadge status={latest.status} />} {latest.currentBrand || triggerLabel(latest.trigger, labels)}</strong>
                     </div>
                     <div className="auto-fetch-execution-date">
                       <strong>{progress}%</strong>
-                      <span>{formatDateTime(latest.createdAt, pool.timezone)}</span>
+                      <span>{formatDateTime(latest.finishedAt || latest.createdAt, pool.timezone, locale)}</span>
                     </div>
                   </div>
                   <div className="auto-fetch-progress" aria-label={`Progreso ${progress}%`}>
                     <div style={{ width: `${progress}%` }} />
                   </div>
                   <div className="auto-fetch-execution-results">
-                    <span><strong>{latest.brandsSucceeded}</strong> / {latest.totalBrands} marcas</span>
-                    <span><strong>{latest.totalShops.toLocaleString()}</strong> tiendas</span>
+                    <span>{stores ? labels.brands : 'Marcas'} <strong>{stores ? review.verifiedBrands : latest.brandsSucceeded} / {latest.totalBrands}</strong></span>
+                    <span>{stores ? labels.stores : 'Tiendas'} <strong>{latest.totalShops.toLocaleString(locale)}</strong></span>
                     {kind === 'menu' && <span><strong>{latest.totalItems.toLocaleString()}</strong> ítems</span>}
                   </div>
-                  {latest.errorMessage && <div className="auto-fetch-execution-error">{latest.errorMessage}</div>}
+                  {latest.status === 'cancelled' ? <div className="auto-fetch-execution-error">{labels.stop}</div>
+                    : (!!latest.errorMessage || review.warning) && !review.issues.length &&
+                      <div className="auto-fetch-execution-error">{labels[fetchIssue(latest.errorMessage)]}</div>}
+                  {stores && <StoreReport review={review} brands={managedBrands} onInspect={brand => inspectBrand(pool.id, brand)} />}
+                </div>}
+
+                {prior && <div className="auto-fetch-execution has-warning" key={prior.run.id}>
+                  <strong>{labels.priorCountry} · {formatDateTime(prior.run.finishedAt, pool.timezone, locale)}</strong>
+                  {!prior.issues.length && <div>{labels[fetchIssue(prior.run.errorMessage)]}</div>}
+                  <StoreReport review={prior} brands={managedBrands} onInspect={brand => inspectBrand(pool.id, brand)} />
                 </div>}
 
                 <button className="auto-fetch-manage-toggle" aria-expanded={isExpanded}
@@ -400,10 +504,15 @@ export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
                     <div>
                       <h3>Marcas del pool</h3>
                       <p>Pausa, ejecuta o detén marcas de forma individual.</p>
+                      {stores && <label className="auto-check-toggle">
+                        <input type="checkbox" checked={!!onlyPending[pool.id]}
+                          onChange={e => setOnlyPending(current => ({ ...current, [pool.id]: e.target.checked }))} />
+                        {labels.onlyPending}
+                      </label>}
                     </div>
                     <div className="search-wrap auto-fetch-brand-search">
                       <SearchIcon />
-                      <input value={brandSearch[pool.id] ?? ''} placeholder="Buscar marca o Brand ID…"
+                      <input id={'auto-fetch-search-' + pool.id} type="search" value={brandSearch[pool.id] ?? ''} placeholder="Buscar marca o Brand ID…"
                         aria-label={`Buscar marcas de ${COUNTRY[pool.country]}`}
                         onChange={event => setBrandSearch(current => ({ ...current, [pool.id]: event.target.value }))} />
                     </div>
@@ -440,6 +549,7 @@ export default function AutoFetchPage({ kind }: { kind: FetchKind }) {
             );
           })}
         </div>
+        {stores && detail && <StoreCheckDetails {...detail} onClose={() => setDetail(undefined)} />}
       </main>
     </>
   );

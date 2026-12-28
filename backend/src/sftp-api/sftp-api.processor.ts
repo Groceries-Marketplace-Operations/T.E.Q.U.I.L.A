@@ -12,6 +12,7 @@ import SftpClient = require('ssh2-sftp-client');
 import { decrypt, encrypt } from '../common/crypto.util';
 import { connectAndListSftp, isTransientSftpError } from './sftp-api-connect';
 import { recoverableFiles } from './sftp-api-recovery';
+import { confirmMenuTasks, MenuTask, menuTaskId, readMenuReply } from './sftp-api-confirmation';
 import { PrismaService } from '../prisma/prisma.service';
 import { DIDI_BASE, parseJsonKeepingIds } from '../queue/handlers/didi-food.util';
 import { resolveSftpApiApplications } from './sftp-api.credentials';
@@ -26,6 +27,8 @@ const MAX_RUN_BYTES = 500 * 1024 * 1024;
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 type Parsed = { name: string; hash: string; shops: string[]; path: string; modified: number; size: number; renamed: string };
 type StagedFile = { stores: [string, Item[]][]; reports: string[] };
+type FileResult = { file: Parsed; errors: string[]; uncertain: boolean; pending: boolean; attempted: boolean; hasReports: boolean };
+type Submitted = MenuTask & { result: FileResult; auditId: string; receipt: Prisma.InputJsonObject };
 
 @Injectable()
 @Processor('sftp-api', { concurrency: 2 })
@@ -92,10 +95,19 @@ export class SftpApiProcessor extends WorkerHost {
         where: { ruleId: rule.id, fileName: { in: eligible.map(e => e.name) } },
         select: { id: true, runId: true, fileName: true, modifiedAt: true, fileHash: true, status: true },
       });
-      const knownNames = new Set(known.map(file => file.fileName));
+      const knownByName = new Map(known.map(file => [file.fileName, file]));
+      let baselines = 0;
       const recovery = await recoverableFiles(this.prisma, rule, run, known, eligible);
-      const fresh = eligible.filter(entry => recovery.has(entry.name)
-        || (run.trigger !== 'recovery' && !knownNames.has(entry.name)));
+      const fresh = eligible.filter(entry => {
+        if (recovery.has(entry.name)) return true;
+        if (run.trigger === 'recovery') return false;
+        const prior = knownByName.get(entry.name);
+        if (!prior) return true;
+        // Never turn a pending or ambiguous write into a new submission. A
+        // completed marker is eligible for a hash check only with newer mtime.
+        return !!prior.modifiedAt && entry.modifyTime > prior.modifiedAt.getTime()
+          && ['processed', 'excluded', 'superseded', 'failed', 'partial_failure'].includes(prior.status);
+      });
       const captures = rule.shopSource === 'filename' ? regexMatches(rule.shopRegex, fresh.map(f => f.name)) : null;
       const invalidNames = new Set<string>();
       // Keep malformed names for a configuration error, but never download unrelated stores.
@@ -121,8 +133,9 @@ export class SftpApiProcessor extends WorkerHost {
       for (const entry of selected) {
         await this.ensureRunning(id);
         const pending = recovery.get(entry.name);
+        const previous = !pending && knownByName.get(entry.name);
         let claimed = false;
-        if (!pending) {
+        if (!pending && !previous) {
           const marker = await this.prisma.sftpApiProcessedFile.createMany({ data: [{ ruleId: rule.id, runId: id, fileName: entry.name,
             modifiedAt: new Date(entry.modifyTime), status: 'processing' }], skipDuplicates: true });
           if (!marker.count) { skipped++; continue; }
@@ -156,6 +169,20 @@ export class SftpApiProcessor extends WorkerHost {
           if (after.size !== entry.size || after.modifyTime !== entry.modifyTime || bytes !== entry.size) throw new Error(`${entry.name} cambió durante la lectura`);
           const buffer = Buffer.concat(chunks);
           const fileHash = hash(buffer);
+          if (previous) {
+            // Compact markers from older releases lost their hash. Establish
+            // a baseline without uploading, even if the timestamp has changed.
+            const baseline = !previous.fileHash || fileHash === previous.fileHash;
+            const claim = await this.prisma.sftpApiProcessedFile.updateMany({
+              where: { id: previous.id, ruleId: rule.id, runId: previous.runId, status: previous.status,
+                modifiedAt: previous.modifiedAt, fileHash: previous.fileHash },
+              data: { modifiedAt: new Date(entry.modifyTime), fileHash,
+                ...(!baseline && { runId: id, status: 'processing', processedAt: null, error: null }) },
+            });
+            if (!previous.fileHash && claim.count) baselines++;
+            if (baseline || !claim.count) { skipped++; continue; }
+            claimed = true;
+          }
           if (pending && ((pending.marker.fileHash !== null && fileHash !== pending.marker.fileHash)
             || Date.now() - entry.modifyTime > maxAge)) {
             skipped++; continue;
@@ -184,6 +211,7 @@ export class SftpApiProcessor extends WorkerHost {
           }
           if (!stores.size) {
             skipped++;
+            await this.prisma.sftpApiProcessedFile.update({ where: { ruleId_fileName: { ruleId: rule.id, fileName: entry.name } }, data: { fileHash } });
             await this.completeFile(rule.id, entry.name, 'excluded', reports.join('\n'));
             continue;
           }
@@ -207,7 +235,9 @@ export class SftpApiProcessor extends WorkerHost {
       if (!parsed.length && !failed) {
         await this.prisma.sftpApiRun.update({ where: { id }, data: { filesSkipped: skipped } });
         await this.prisma.sftpApiRule.update({ where: { id: rule.id }, data: { lastReadAt: new Date() } });
-        await this.finish(id, 'no_files', 'Sin productos nuevos para tiendas registradas de esta marca.');
+        await this.finish(id, 'no_files', baselines
+          ? `Se guardó la primera huella de ${baselines} archivos históricos. No se reenviaron. Revisa si requieren una nueva carga.`
+          : 'Sin productos nuevos para tiendas registradas de esta marca.');
         return;
       }
       if (!rule.renameFile) await client.end().catch(() => undefined);
@@ -215,16 +245,18 @@ export class SftpApiProcessor extends WorkerHost {
       const latestByShop = new Map<string, Parsed>();
       for (const file of parsed) for (const shop of file.shops) latestByShop.set(shop, file);
       const configHash = hash(JSON.stringify({ version: 2, base: DIDI_BASE, appId: application.appId, sftpApplicationId: rule.sftpApplicationId, mode: run.mode, mapping: rule.mapping, shopSource: rule.shopSource, shopRegex: rule.shopRegex }));
+      const checks: Submitted[] = [];
+      const fullResults: FileResult[] = [];
+      let waiting = 0;
       for (const file of parsed) {
         await this.ensureRunning(id);
         const staged = JSON.parse(decrypt(await readFile(file.path, 'utf8'), key)) as StagedFile;
-        const fileErrors: string[] = [];
-        let fileUncertain = false;
-        let attempted = false;
+        const resultFile: FileResult = { file, errors: [], uncertain: false, pending: false, attempted: false, hasReports: !!staged.reports.length };
+        const fileErrors = resultFile.errors;
         for (const [shop, items] of staged.stores) {
           if (run.mode === 'full' && latestByShop.get(shop) !== file) continue;
           await this.ensureRunning(id);
-          attempted = true;
+          resultFile.attempted = true;
           const batches: Item[][] = [];
           if (run.mode === 'full') batches.push(items);
           else for (let offset = 0; offset < items.length; offset += STOCK_BATCH_SIZE) batches.push(items.slice(offset, offset + STOCK_BATCH_SIZE));
@@ -270,29 +302,37 @@ export class SftpApiProcessor extends WorkerHost {
               // MD5 of the exact JSON body + app secret, sent only over HTTPS.
               // Not used for storage encryption (AES-GCM) or file hashes (SHA-256).
               // Changing this requires a provider-supported signing protocol.
-              response = await fetch(DIDI_BASE + endpoint, { method: 'POST', signal: AbortSignal.timeout(60_000),
+              response = await fetch(DIDI_BASE + endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60_000),
                 headers: { 'content-type': 'application/json; charset=utf-8', 'didi-header-sign': createHash('md5').update(body + secret).digest('hex') }, body });
-              result = parseJsonKeepingIds(await response.text());
-              if (!result || typeof result !== 'object' || typeof result.errno !== 'number') throw new Error('Respuesta API no válida');
+              result = readMenuReply(await response.text());
+              if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('Respuesta API no válida');
+              const hasTask = run.mode === 'full' && menuTaskId(result);
+              if (!hasTask && (typeof result.errno !== 'number' || response.status >= 500 || response.status === 408
+                || (run.mode === 'full' && (menuTaskId(result) === null || result.errno === 0)))) {
+                throw new Error('Respuesta de carga ambigua');
+              }
             } catch {
               await this.prisma.sftpApiUpload.update({ where: { id: audit.id }, data: { status: 'unknown', error: 'No se pudo confirmar la respuesta; revisa la tienda antes de repetir', durationMs: Date.now() - sentAt.getTime() } });
-              failed++; fileUncertain = true;
+              failed++; resultFile.uncertain = true;
               fileErrors.push(`Tienda ${shop}: respuesta no confirmada; revisa el reporte antes de reprocesar`);
               break;
             } finally {
               await cooldown?.();
             }
             const ok = response.ok && result.errno === 0;
-            const taskId = result.data?.taskID ?? result.data?.taskId ?? result.taskID;
+            const taskId = menuTaskId(result);
+            const submitted = run.mode === 'full' && !!taskId;
             let cleanText = JSON.stringify(redact(result));
             for (const sensitive of [secret, password, token]) if (sensitive) cleanText = cleanText.split(JSON.stringify(sensitive).slice(1, -1)).join('<redacted>');
-            const cleanResult = JSON.parse(cleanText) as Prisma.InputJsonValue;
+            const cleanResult = JSON.parse(cleanText) as Prisma.InputJsonObject;
             await this.prisma.sftpApiUpload.update({ where: { id: audit.id }, data: {
-              status: ok ? (run.mode === 'full' ? 'accepted' : 'succeeded') : 'failed', httpStatus: response.status,
+              status: submitted ? 'confirmation_pending' : ok ? 'succeeded' : 'failed', httpStatus: response.status,
               response: cleanResult, taskId: taskId == null ? null : String(taskId),
-              error: ok ? null : `API errno=${result.errno}; HTTP ${response.status}`, durationMs: Date.now() - sentAt.getTime(),
+              error: ok || submitted ? null : `API errno=${result.errno}; HTTP ${response.status}`, durationMs: Date.now() - sentAt.getTime(),
             } });
-            if (ok) await this.prisma.sftpApiRule.update({ where: { id: rule.id }, data: { lastUploadAt: sentAt } });
+            if (submitted && taskId) {
+              checks.push({ taskId, shop, token, auditId: audit.id, receipt: cleanResult, result: resultFile });
+            } else if (ok) await this.prisma.sftpApiRule.update({ where: { id: rule.id }, data: { lastUploadAt: sentAt } });
             else {
               failed++;
               fileErrors.push(`Tienda ${shop}: API errno=${result.errno}; HTTP ${response.status}`);
@@ -300,33 +340,50 @@ export class SftpApiProcessor extends WorkerHost {
             }
           }
         }
-        if (attempted && !fileErrors.length && file.renamed !== file.name) {
-          try {
-            await this.ensureRunning(id);
-            const originalPath = posix.join(rootPath, file.name);
-            const targetPath = posix.join(rootPath, file.renamed);
-            const current = await client.stat(originalPath);
-            if (current.size !== file.size || current.modifyTime !== file.modified) throw new Error('El archivo cambió antes de renombrarlo');
-            if (await client.exists(targetPath)) throw new Error('El nombre de destino ya existe: ' + file.renamed);
-            // Reserve the alias before changing the remote file so a crash cannot
-            // cause another upload under the new name. Keep both dedup markers.
-            const alias = await this.prisma.sftpApiProcessedFile.createMany({ data: [{ ruleId: rule.id,
-              fileName: file.renamed, fileHash: file.hash, status: 'processed', processedAt: new Date() }], skipDuplicates: true });
-            if (!alias.count) throw new Error('El nombre de destino ya está registrado: ' + file.renamed);
-            await client.rename(originalPath, targetPath);
-            staged.reports.push('Archivo renombrado a ' + file.renamed);
-          } catch (error) {
-            failed++;
-            fileErrors.push('Envíos aceptados; no se pudo renombrar: ' + safeError(error));
-          }
+        if (run.mode === 'full') {
+          fullResults.push(resultFile);
+        } else {
+          failed += await this.finalize(id, rule.id, resultFile, staged.reports, client, rootPath, safeError);
         }
-        await this.completeFile(rule.id, file.name, fileUncertain ? 'needs_review' : fileErrors.length ? 'partial_failure' : attempted ? 'processed' : 'superseded', [...fileErrors, ...staged.reports].join('\n') || undefined);
-        await rm(file.path, { force: true });
+      }
+
+      // Persist every receipt before querying tasks. No code in this phase
+      // can call uploadGrocery or retry an ambiguous write.
+      await confirmMenuTasks(application.id, checks, () => this.ensureRunning(id),
+        shop => this.auth(application.appId, secret, shop), async (task, final, polls) => {
+          await this.prisma.sftpApiUpload.update({ where: { id: task.auditId }, data: {
+            status: final.status, error: final.error,
+            response: { ...task.receipt, taskConfirmation: { taskStatus: final.taskStatus, issues: final.issues, polls } },
+          } });
+          if (final.status === 'succeeded') {
+            await this.prisma.sftpApiRule.update({ where: { id: rule.id }, data: { lastUploadAt: new Date() } });
+            return;
+          }
+          task.result.errors.push(`Tienda ${task.shop}, Task ID ${task.taskId}: ${final.error}`);
+          if (final.status === 'confirmation_pending') {
+            waiting++;
+            task.result.pending = true;
+          } else {
+            failed++;
+            if (final.status === 'unknown') task.result.uncertain = true;
+          }
+        });
+      for (const result of fullResults) {
+        await this.ensureRunning(id);
+        // Large product lists and row reports stay in the encrypted staging area.
+        const reports = result.hasReports
+          ? (JSON.parse(decrypt(await readFile(result.file.path, 'utf8'), key)) as StagedFile).reports : [];
+        failed += await this.finalize(id, rule.id, result, reports, client, rootPath, safeError);
       }
       await this.prisma.sftpApiRun.update({ where: { id }, data: { filesSkipped: skipped } });
-      await this.finish(id, failed ? 'partial_failure' : run.mode === 'full' ? 'accepted' : 'succeeded', failed ? `${failed} errores de archivo o tienda; las demás tiendas continuaron. Consulta los reportes.` : undefined);
+      const warning = [
+        ...(failed || waiting ? [`${failed} errores de archivo o tienda. ${waiting} Task ID pendientes. Consulta los reportes antes de repetir una carga.`] : []),
+        ...(baselines ? [`Se guardó la primera huella de ${baselines} archivos históricos sin reenviarlos.`] : []),
+      ].join(' ') || undefined;
+      await this.finish(id, failed ? 'partial_failure' : waiting ? 'confirmation_pending' : 'succeeded', warning);
     } catch (error) {
-      const uncertain = await this.prisma.sftpApiUpload.count({ where: { runId: id, status: 'sending' } });
+      const uncertain = await this.prisma.sftpApiUpload.count({ where: { runId: id, status: 'sending' } })
+        || await this.prisma.sftpApiUpload.count({ where: { runId: id, status: 'confirmation_pending' } });
       if (uncertain) await this.review(id, 'Ejecución interrumpida tras preparar un envío; requiere revisión. La programación no se modifica.');
       else {
         await this.prisma.sftpApiProcessedFile.updateMany({ where: { runId: id, status: 'processing' }, data: { status: 'failed', error: safeError(error), processedAt: new Date() } });
@@ -339,8 +396,46 @@ export class SftpApiProcessor extends WorkerHost {
     }
   }
 
+  private async finalize(runId: string, ruleId: string, result: FileResult, reports: string[],
+    client: SftpClient, root: string, safeError: (error: unknown) => string) {
+    const { file, errors, attempted } = result;
+    let failures = 0;
+    if (attempted && !errors.length && file.renamed !== file.name) {
+      try {
+        await this.ensureRunning(runId);
+        const originalPath = posix.join(root, file.name);
+        const targetPath = posix.join(root, file.renamed);
+        const current = await client.stat(originalPath);
+        if (current.size !== file.size || current.modifyTime !== file.modified) throw new Error('El archivo cambió antes de renombrarlo');
+        if (await client.exists(targetPath)) throw new Error('El nombre de destino ya existe: ' + file.renamed);
+        // Only a previously reserved alias can be reused when its remote file
+        // has been removed. Never replace an active marker from another run.
+        const alias = await this.prisma.sftpApiProcessedFile.createMany({ data: [{ ruleId,
+          fileName: file.renamed, fileHash: file.hash, status: 'processed', processedAt: new Date() }], skipDuplicates: true });
+        if (!alias.count) {
+          const reused = await this.prisma.sftpApiProcessedFile.updateMany({
+            where: { ruleId, fileName: file.renamed, status: 'processed', runId: null, modifiedAt: null },
+            data: { fileHash: file.hash, processedAt: new Date() },
+          });
+          if (!reused.count) throw new Error('El nombre de destino ya está registrado: ' + file.renamed);
+        }
+        await client.rename(originalPath, targetPath);
+        reports.push('Archivo renombrado a ' + file.renamed);
+      } catch (error) {
+        failures++;
+        errors.push('Envíos confirmados. No se pudo renombrar: ' + safeError(error));
+      }
+    }
+    const status = result.uncertain ? 'needs_review' : result.pending ? 'confirmation_pending'
+      : errors.length ? 'partial_failure' : attempted ? 'processed' : 'superseded';
+    await this.completeFile(ruleId, file.name, status, [...errors, ...reports].join('\n') || undefined);
+    await rm(file.path, { force: true });
+    return failures;
+  }
+
   private async completeFile(ruleId: string, fileName: string, status: string, error?: string) {
-    await this.prisma.sftpApiProcessedFile.update({ where: { ruleId_fileName: { ruleId, fileName } }, data: { status, error: error ?? null, processedAt: new Date() } });
+    await this.prisma.sftpApiProcessedFile.update({ where: { ruleId_fileName: { ruleId, fileName } },
+      data: { status, error: error ?? null, processedAt: status === 'confirmation_pending' ? null : new Date() } });
   }
 
   private async auth(appId: string, secret: string, shop: string): Promise<string> {

@@ -50,6 +50,7 @@ const TASK_INCLUDE = {
           executionType: true,
           assignmentStrategy: true,
           action: true,
+          handler: { select: { name: true } },
         },
       },
       assignedTo: { select: { id: true, name: true, email: true } },

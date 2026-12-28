@@ -1,12 +1,13 @@
 import client from '../../api/client';
 import type { Application, Country, Paginated } from '../../types';
+import type { StoreFetchCounts } from '../integrations/storeFetchReview';
 
 export interface BrandStoreFetchStatus {
   status: 'idle' | 'queued' | 'running' | 'completed' | 'failed';
   applicationId: string;
   updatedAt?: string;
   error?: string;
-  result?: {
+  result?: StoreFetchCounts & {
     source: 'local' | 'didi';
     totalShops: number;
     created: number;

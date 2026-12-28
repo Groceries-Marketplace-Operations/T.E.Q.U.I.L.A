@@ -172,7 +172,11 @@ test('fresh shop discovery skips secondary brands, missing brand and ambiguous s
       default: throw new Error('Unexpected URL');
     }
   });
-  assert.deepEqual(await h.run(), { source: 'didi', totalShops: 1, created: 1, updated: 0, skipped: 6, detailFailures: 0 });
+  assert.deepEqual(await h.run(), {
+    source: 'didi', totalShops: 1, created: 1, updated: 0, skipped: 1, detailFailures: 5,
+    unverified: 5, otherBrands: 1, conflicts: 0, recovered: 0, rateLimited: 0,
+    missingLocal: 0, authorizationFailures: 0,
+  });
   assert.equal((await h.run()).created, 0);
   assert.equal(paths.filter(p => p === '/v1/shop/shop/list').length, 2);
   assert.equal(paths.filter(p => p === '/v1/shop/shop/detail').length, 10);

@@ -66,7 +66,7 @@ function harness(t: TestContext) {
       return ids.map(orderId => ({ orderId, status: 120 }));
     } },
     storeCrClosure: {
-      findUnique: async () => state.row && { ...state.row },
+      findUnique: async () => state.row && { ...state.row, shop: { shopId: stallShopId } },
       findFirst: async () => state.row,
       findMany: async () => state.row ? [{ ...state.row }] : [],
       create: async ({ data }: any) => (state.row = { ...data, id: 'c', status: 'pending', attempts: 0, notificationAttempts: 0, notificationStatus: 'waiting' }),
@@ -86,6 +86,10 @@ function harness(t: TestContext) {
     const url = new URL(String(input));
     if (url.pathname.endsWith('/authtoken/refresh')) return Response.json({ errno: 0, data: { refresh_token: 'r' } });
     if (url.pathname.endsWith('/authtoken/get')) return Response.json({ errno: 0, data: { auth_token: 't' } });
+    if (url.pathname.endsWith('/shop/detail')) {
+      assert.equal(state.inTx, false);
+      return Response.json({ errno: 0, data: { shop_id: stallShopId, app_shop_id: shop.appShopId, biz_status: 1 } });
+    }
     if (url.pathname.endsWith('/order/detail')) {
       assert.equal(state.inTx, false);
       state.detailCalls++;

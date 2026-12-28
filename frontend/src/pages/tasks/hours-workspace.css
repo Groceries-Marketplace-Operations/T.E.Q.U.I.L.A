@@ -66,5 +66,11 @@
 }
 
 .hp-approval a { margin-inline-start: 8px; color: var(--orange-dark); font-weight: 600; }
+.hp-coverage { margin: 12px 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; font-size: .82rem; background: var(--surface-2); font-variant-numeric: tabular-nums; }
+.hp-coverage[data-warning=true] { border-inline-start: 3px solid var(--orange-dark); }
+.hp-coverage .hp-between span { font-size: .76rem; color: var(--text-secondary); }
+.hp-coverage p, .hp-coverage details { margin: 6px 0 0; }
+.hp-coverage details:not([open]) summary { margin-bottom: 0; }
+.hp-coverage .hours-table { background: var(--surface); max-height: 260px; }
 .hp-review-deadline { flex: 1 0 100%; }
 .hours-panel .hp-review-deadline p { margin-top: 3px; font-size: .82rem; }

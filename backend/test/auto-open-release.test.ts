@@ -436,6 +436,7 @@ for (const [reason, outcome, failed, unknown] of [
   ['unknown_status', 'unverified', 0, 1],
   ['identity', 'unverified', 0, 1],
   ['no_ack', 'closed', 1, 0],
+  ['gateway', 'closed', 1, 0],
   ['auth', 'failed', 1, 0],
   ['request', 'failed', 1, 0],
 ] as const) {
@@ -451,6 +452,7 @@ for (const [reason, outcome, failed, unknown] of [
       if (url.includes('/shop/setStatus')) {
         writes++;
         if (reason === 'no_ack') throw Error('sensitive-data');
+        if (reason === 'gateway') return Response.json({ errno: 42, errmsg: 'sensitive-data' }, { status: 503 });
         if (reason === 'request') return Response.json({ errno: 42, errmsg: 'sensitive-data' });
       }
       if (url.includes('/shop/detail')) {
@@ -471,7 +473,7 @@ for (const [reason, outcome, failed, unknown] of [
     assert.equal(value.execution.shopsUnverified, unknown);
     assert.equal(value.results.length, 1);
     assert.equal(value.results[0].outcome, outcome);
-    assert.equal(value.results[0].reason, reason === 'no_ack' ? 'biz_closed' : reason);
+    assert.equal(value.results[0].reason, reason === 'no_ack' || reason === 'gateway' ? 'biz_closed' : reason);
     assert.equal(writes, reason === 'auth' ? 0 : 1);
     assert.equal(reads, ['auth', 'request'].includes(reason) ? 0 : 2);
     assert.doesNotMatch(JSON.stringify([value.results, value.execution]), /sensitive-data|auth_token/);

@@ -27,6 +27,8 @@ import {
   parseDidiOrderWebhookPayload,
 } from '../src/didi-order-webhooks/didi-order-webhooks.service';
 import { fetchShopIdMap } from '../src/queue/handlers/didi-food.util';
+import { CompletionRateOrderService } from '../src/didi-order-webhooks/completion-rate-order.service';
+import { OrderCreationOutboxService } from '../src/didi-order-webhooks/order-creation-outbox.service';
 
 const KEY = '42'.repeat(32);
 const TOKEN = 'A'.repeat(43);
@@ -261,6 +263,7 @@ interface ExistingEvent {
 }
 
 function receiver(options: {
+  completionOrders?: CompletionRateOrderService;
   autoAccept?: boolean;
   secondConfirmation?: boolean;
   secondDelaySeconds?: number;
@@ -572,6 +575,7 @@ function receiver(options: {
     config as never,
     undefined,
     options.orderForwarding as never,
+    options.completionOrders,
   );
   (value as unknown as {
     waitForAutomaticSecondAcceptance: (deadlineAt: number, delayMs: number) => Promise<boolean>;
@@ -612,6 +616,89 @@ function receiver(options: {
     currentEvent: () => existing,
   };
 }
+
+const creationPayload = () => Buffer.from(payload({ shopId: REMOTE_SHOP_ID, priceJson: '{"private":"fixture"}' })
+  .toString().replace('"timestamp":1770000000000', '"timestamp":1700000000'));
+
+test('a stalled CR writer cannot block confirmation or replay a second delivery, both exact copies are persisted', async t => {
+  const statements: Prisma.Sql[] = [];
+  let release!: () => void;
+  const stalled = new Promise<void>(resolve => { release = resolve; });
+  const outbox = new OrderCreationOutboxService({
+    $executeRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      statements.push(Prisma.sql(strings, ...values));
+      return 1;
+    },
+  } as never, { $transaction: async () => { await stalled; throw new Error('CR temporarily offline'); } } as never);
+  const completionOrders = new CompletionRateOrderService({} as never, {} as never, outbox);
+  const copies: Buffer[] = [];
+  const subject = receiver({
+    completionOrders, secondConfirmation: false,
+    orderForwarding: {
+      persist: async data => { copies.push(data.rawBody); return String(copies.length); },
+      publish: () => undefined,
+    },
+  });
+  let confirmations = 0;
+  t.mock.method(globalThis, 'fetch', async (input: string | URL) => {
+    if (String(input).endsWith('/confirm')) confirmations++;
+    return Response.json({ errno: 0, data: { refresh_token: 'refresh', auth_token: 'token' } });
+  });
+  const body = creationPayload();
+  const worker = outbox.recover();
+  try {
+    const first = await subject.value.receive(TOKEN, body);
+    assert.equal(first.accepted, true);
+    assert.equal((await subject.value.receive(TOKEN, body)).deduplicated, true);
+    assert.equal(confirmations, 1);
+    assert.deepEqual(copies, [body, body]);
+    assert.equal(statements.length, 2);
+    for (const statement of statements) {
+      assert.match(statement.sql, /INSERT INTO didi_order_new_cr_outbox/);
+      assert.match(statement.sql, /UPDATE didi_order_webhook_request/);
+      assert.doesNotMatch(statement.sql, /INSERT INTO completion_rate_order/);
+      assert.ok(statement.values.includes(ORDER_ID));
+      assert.ok(statement.values.includes(REMOTE_SHOP_ID));
+      assert.doesNotMatch(JSON.stringify(statement.values), /fixture|private|auth_token|order_info/);
+    }
+  } finally {
+    release();
+    await worker;
+  }
+});
+
+test('orderNew still validates lifecycle and shop identity before claiming any confirmation', async t => {
+  const stage = t.mock.fn(async () => 0);
+  const outbox = new OrderCreationOutboxService({ $executeRaw: stage } as never, {} as never);
+  const completionOrders = new CompletionRateOrderService({} as never, {} as never, outbox);
+  const copies: Buffer[] = [];
+  const subject = receiver({ completionOrders, orderForwarding: {
+    persist: async input => { copies.push(input.rawBody); return 'id'; }, publish: () => undefined,
+  } });
+  const request = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected request'); });
+  const normal = creationPayload();
+  const invalid = Buffer.from(normal.toString().replace('1700000000', '9999999999'));
+  await assert.rejects(subject.value.receive(TOKEN, invalid), /Invalid order timestamp/);
+  await assert.rejects(subject.value.receive(TOKEN, normal), /shop does not match/);
+  assert.equal(stage.mock.callCount(), 1);
+  assert.deepEqual(copies, [invalid, normal]);
+  assert.equal(request.mock.callCount(), 0);
+  assert.equal(subject.eventCreates.length, 0);
+});
+
+test('outbox failure uses legacy persistence and an OFF merchant never sends a confirmation', async t => {
+  const outbox = new OrderCreationOutboxService({
+    $executeRaw: async () => { throw new Error('receipt table unavailable'); },
+  } as never, {} as never);
+  const fallback = t.mock.fn(async () => 1);
+  const completionOrders = new CompletionRateOrderService({ $executeRaw: fallback } as never, {} as never, outbox);
+  const subject = receiver({ completionOrders, autoAccept: false });
+  const request = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected request'); });
+  assert.equal((await subject.value.receive(TOKEN, creationPayload())).status, 'acceptance_skipped');
+  assert.equal(fallback.mock.callCount(), 1);
+  assert.equal(request.mock.callCount(), 0);
+  assert.equal(subject.shopFindCalls.length, 0);
+});
 
 test('receiver gets the shop token and confirms once with the exact order ID', async () => {
   const subject = receiver();

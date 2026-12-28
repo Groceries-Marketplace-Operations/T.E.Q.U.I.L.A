@@ -1,4 +1,6 @@
 import { createHash } from 'crypto';
+import { appendInventoryPage, readInventoryResponse } from './store-list-strict';
+import { storeRead } from '../../shops/didi-read-budget';
 
 export const DIDI_BASE = 'https://openapi.didi-food.com';
 
@@ -134,6 +136,16 @@ export async function getAuthToken(
   appSecret: string,
   appShopId: string,
   signal?: AbortSignal,
+  options?: { inventory?: boolean; background?: boolean },
+): Promise<string> {
+  if (options?.background || options?.inventory) {
+    return storeRead(appId, 'auth', () => requestShopToken(appId, appSecret, appShopId, signal, options), signal);
+  }
+  return requestShopToken(appId, appSecret, appShopId, signal);
+}
+
+async function requestShopToken(
+  appId: string, appSecret: string, appShopId: string, signal?: AbortSignal, options?: {inventory?: boolean},
 ): Promise<string> {
   const timestamp = String(Math.floor(Date.now() / 1000));
 
@@ -145,7 +157,9 @@ export async function getAuthToken(
 
   const refreshEndpoint = 'GET /v1/auth/authtoken/refresh';
   const refreshRes = await fetchWithEndpointContext(refreshEndpoint, refreshUrl, { signal });
-  const refreshBody = parseJsonKeepingIds(await refreshRes.text());
+  const refreshText = await refreshRes.text();
+  if (options?.inventory && refreshRes.status === 429) throw new Error('Refresh throttled (errno=10005)');
+  const refreshBody = parseJsonKeepingIds(refreshText);
   if (!refreshRes.ok || refreshBody.errno !== 0) {
     throw new Error(
       `${refreshEndpoint} failed: ${refreshBody.errmsg ?? `HTTP ${refreshRes.status}`} (errno=${refreshBody.errno ?? 'unknown'})`,
@@ -161,7 +175,9 @@ export async function getAuthToken(
 
   const getEndpoint = 'GET /v1/auth/authtoken/get';
   const getRes = await fetchWithEndpointContext(getEndpoint, getUrl, { signal });
-  const getBody = parseJsonKeepingIds(await getRes.text());
+  const getText = await getRes.text();
+  if (options?.inventory && getRes.status === 429) throw new Error('Token throttled (errno=10005)');
+  const getBody = parseJsonKeepingIds(getText);
   if (!getRes.ok || getBody.errno !== 0) {
     throw new Error(
       `${getEndpoint} failed: ${getBody.errmsg ?? `HTTP ${getRes.status}`} (errno=${getBody.errno ?? 'unknown'})`,
@@ -176,6 +192,8 @@ export async function getAuthToken(
  * Fetch all shops for an app and return a map of shop_id → app_shop_id.
  * Uses POST /v1/shop/shop/list with pagination (page_size=100).
  * Waits COOLDOWN_SHOPLIST_MS between pages to respect DiDi's rate limit.
+ * Strict inventory scans always read a complete directory, even when a
+ * target is supplied. Targeted order lookups keep their original fast path.
  */
 export async function fetchShopIdMap(
   appId: string,
@@ -185,34 +203,50 @@ export async function fetchShopIdMap(
     signal?: AbortSignal;
     maxPages?: number;
     maxRateLimitRetries?: number;
+    strictInventory?: boolean;
+    beforePage?: () => Promise<void> | void;
   } = {},
 ): Promise<Map<string, string>> {
   const pageSize = 100;
   const allShops: { shopId: string; appShopId: string }[] = [];
   const unresolved = targetShopIds ? new Set(targetShopIds) : null;
+  const inventory = options.strictInventory ? new Map<string, string>() : undefined;
+  const pageLimit = inventory ? Math.min(options.maxPages ?? 1000, 1000) : options.maxPages ?? Infinity;
+  const retryLimit = inventory ? Math.min(options.maxRateLimitRetries ?? 2, 3) : options.maxRateLimitRetries ?? Infinity;
+  if (inventory && (!Number.isInteger(pageLimit) || !Number.isInteger(retryLimit) || retryLimit < 0)) {
+    throw new Error('Invalid inventory pagination limits');
+  }
+  let expectedTotal: number | undefined;
   let pageNo = 1;
   let rateLimitRetries = 0;
 
   while (true) {
-    if (pageNo > (options.maxPages ?? Number.POSITIVE_INFINITY)) {
+    if (pageNo > pageLimit) {
       throw new Error('POST /v1/shop/shop/list exceeded the bounded page limit');
     }
     if (options.signal?.aborted) throw options.signal.reason;
+    if (options.beforePage) {
+      await options.beforePage();
+      options.signal?.throwIfAborted();
+    }
     const timestamp = String(Math.floor(Date.now() / 1000));
     const params: Record<string, string | number> = { app_id: appId, page_no: pageNo, page_size: pageSize, timestamp };
     params.sign = generateSignature(params, appSecret);
 
     const endpoint = 'POST /v1/shop/shop/list';
-    const res = await fetchWithEndpointContext(endpoint, `${DIDI_BASE}/v1/shop/shop/list`, {
+    const request = (signal?: AbortSignal) => fetchWithEndpointContext(endpoint, `${DIDI_BASE}/v1/shop/shop/list`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
-      signal: options.signal,
+      signal,
     });
 
-    const body = parseJsonKeepingIds(await res.text());
+    const checked = inventory ? await storeRead(appId, 'list',
+      () => readInventoryResponse(request, pageNo, options.signal), options.signal) : undefined;
+    const res = checked?.res ?? await request(options.signal);
+    const body = checked?.body ?? parseJsonKeepingIds(await res.text());
     if (body.errno === 10005) {
-      if (rateLimitRetries >= (options.maxRateLimitRetries ?? Number.POSITIVE_INFINITY)) {
+      if (rateLimitRetries >= retryLimit) {
         throw new Error(
           `${endpoint} remained rate limited after ${rateLimitRetries + 1} attempt(s)`,
         );
@@ -222,6 +256,14 @@ export async function fetchShopIdMap(
       continue;
     }
     rateLimitRetries = 0;
+    if (inventory) {
+      expectedTotal = appendInventoryPage(inventory, body.data, pageNo, pageSize, expectedTotal);
+      if (inventory.size === expectedTotal) return inventory;
+      if (expectedTotal > pageLimit * pageSize) throw new Error(`${endpoint} exceeded the bounded page limit`);
+      pageNo++;
+      await sleepWithAbort(COOLDOWN_SHOPLIST_MS, options.signal);
+      continue;
+    }
     if (!res.ok || body.errno !== 0) {
       throw new Error(
         `${endpoint} failed on page ${pageNo}: ${body.errmsg ?? `HTTP ${res.status}`} (errno=${body.errno ?? 'unknown'})`,
@@ -238,7 +280,7 @@ export async function fetchShopIdMap(
     const total: number = body.data?.total ?? 0;
     if (unresolved?.size === 0 || allShops.length >= total || shops.length < pageSize) break;
 
-    if (pageNo >= (options.maxPages ?? Number.POSITIVE_INFINITY)) {
+    if (pageNo >= pageLimit) {
       throw new Error('POST /v1/shop/shop/list exceeded the bounded page limit');
     }
     pageNo++;

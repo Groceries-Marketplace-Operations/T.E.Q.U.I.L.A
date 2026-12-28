@@ -5,7 +5,7 @@ import { useHoursApprovalAccess } from './useHoursApprovalAccess';
 import client from '../../api/client';
 import { hoursGuide } from './hours-guide';
 import { useHoursUi } from './hours-ui';
-import { HoursDetails, type Group } from './HoursDetails';
+import { HoursCoverage, HoursDetails, type Group } from './HoursDetails';
 import { HoursCalendar } from './HoursCalendar';
 import { HoursTemplatePicker } from './HoursTemplatePicker';
 import { HoursTiming } from './HoursTiming';
@@ -427,6 +427,7 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
 
       {hasRows&&<>
         <Impact groups={preview.groups}/>
+        {!preview.errors && <HoursCoverage groups={preview.groups}/>}
         <aside className="hours-notice hp-warning" role="note">
           <strong>{t('Updating existing hours')}</strong> {examples.notice}
         </aside>

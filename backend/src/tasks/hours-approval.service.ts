@@ -268,7 +268,8 @@ export class HoursApprovalService {
     }
     try {
       const {plan}=await this.loadPlan(row);
-      return {...base,groups:this.hours.previewGroups(plan),skippedShops:plan.skippedShops,warning:null};
+      const groups = base.status === 'pending' ? await this.hours.previewWithCoverage(plan) : this.hours.previewGroups(plan);
+      return {...base,groups,skippedShops:plan.skippedShops,warning:null};
     } catch {
       return {...base,groups:[],skippedShops:[],warning:base.status==='pending'
         ? 'No fue posible validar la copia original, las tiendas o el acceso del solicitante. Rechaza la solicitud y pide una carga nueva.'

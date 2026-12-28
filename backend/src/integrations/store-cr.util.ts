@@ -1,6 +1,8 @@
 import { ConflictException } from '@nestjs/common';
 
-export const STORE_CR_BLOCKING_STATUSES = ['pending', 'closing', 'closed', 'unknown'];
+// A failed close still represents an active decision. Only a suppression or
+// the end of this operational day releases the automatic opening guard.
+export const STORE_CR_BLOCKING_STATUSES = ['pending', 'closing', 'closed', 'observed_closed', 'unknown', 'failed'];
 export const STORE_CR_CONFLICT = 'STORE_CR_AUTO_CLOSURE';
 
 export function operationalDay(country: string, now: Date) {

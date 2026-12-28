@@ -3,7 +3,7 @@ import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 import { KaType, Prisma } from '@prisma/client';
-import { CatalogSyncService } from '../catalog/catalog-sync.service';
+import { CatalogSyncService, StoreFetchSession } from '../catalog/catalog-sync.service';
 import { JobPrismaService } from '../prisma/prisma.service';
 
 interface FetchLog {
@@ -13,6 +13,31 @@ interface FetchLog {
   shops: number;
   items: number;
   error?: string;
+  applicationShops?: number;
+  detailFailures?: number;
+  missingLocal?: number;
+  unverified?: number;
+  otherBrands?: number;
+  recovered?: number;
+  rateLimited?: number;
+  authorizationFailures?: number;
+  created?: number;
+  updated?: number;
+  unchanged?: number;
+}
+
+// Pool history is visible to operators. Never echo an upstream response, URL,
+// Prisma invocation, identifiers from a conflict or an authentication secret.
+function fetchMessage(error: unknown) {
+  const text = error instanceof Error ? error.message : '';
+  if (/active emergency/i.test(text)) return 'Store fetch deferred during an active emergency';
+  if (/10005|HTTP 429|rate limited/i.test(text)) return 'DiDi rate limit (10005/429)';
+  if (/10101|authorization/i.test(text)) return 'DiDi store authorization missing (10101)';
+  if (/timed out|timeout|P2024/i.test(text)) return 'Fetch timed out';
+  if (/conflicting store identifiers|synchronize shop mappings|unique constraint/i.test(text)) return 'Conflicting store identifiers';
+  if (/linked application|link changed/i.test(text)) return 'Invalid or changed linked application';
+  if (/\/v1\/shop\/shop\/list/.test(text)) return 'Incomplete or invalid store directory';
+  return 'Catalog fetch failed';
 }
 
 class CountryFetchStoppedError extends Error {}
@@ -74,12 +99,15 @@ export class AutoFetchProcessor extends WorkerHost {
       orderBy: [{ applicationId: 'asc' }, { brandName: 'asc' }],
     })).filter(brand => execution.requestedBrandIds.length > 0 || settings.get(brand.id)?.active !== false);
 
+    const targetCount = execution.requestedBrandIds.length || brands.length;
     await this.prisma.autoFetchExecution.update({
       where: { id: executionId },
-      data: { totalBrands: brands.length },
+      data: { totalBrands: targetCount },
     });
 
     const logs: FetchLog[] = [];
+    const session: StoreFetchSession = {};
+    const stores = execution.pool.kind === 'stores';
     let successful = 0;
     let complete = 0;
     let cancelled = 0;
@@ -95,6 +123,7 @@ export class AutoFetchProcessor extends WorkerHost {
           countryCancelled = true;
           break;
         }
+        if (!(error instanceof BrandFetchStoppedError)) throw error;
         cancelled++;
         logs.push({ brandId: brand.id, brandName: brand.brandName, success: false, shops: 0, items: 0, error: 'Stopped manually' });
         continue;
@@ -102,35 +131,52 @@ export class AutoFetchProcessor extends WorkerHost {
 
       await this.prisma.autoFetchExecution.updateMany({
         where: { id: executionId, status: 'running' },
-        data: { currentBrand: brand.brandName, progressPercent: Math.floor((index / Math.max(brands.length, 1)) * 100) },
+        data: {
+          currentBrand: brand.brandName, progressPercent: Math.floor((index / Math.max(brands.length, 1)) * 100),
+          ...(index > 0 ? {
+            brandsSucceeded: stores ? complete : successful, totalShops, totalItems,
+            logs: { brands: logs.slice() } as unknown as Prisma.InputJsonValue,
+          } : {}),
+        },
       });
       const ensureActive = () => this.ensureActive(executionId, brand.id);
       try {
-        if (execution.pool.kind === 'stores') {
-          const result = await this.catalog.syncBrandStores(brand.id, ensureActive);
+        if (stores) {
+          const result = await this.catalog.syncBrandStores(brand.id, ensureActive, session);
           await ensureActive();
           totalShops += result.totalShops;
+          const { detailFailures, missingLocal, applicationShops, unverified, otherBrands,
+            recovered, rateLimited, authorizationFailures } = result;
+          const verified = !detailFailures && !missingLocal;
+          const success = verified || result.totalShops > 0;
           logs.push({
             brandId: brand.id,
             brandName: brand.brandName,
-            success: true,
+            success,
             shops: result.totalShops,
             items: 0,
-            error: result.detailFailures > 0 ? `${result.detailFailures} shop detail(s) failed` : undefined,
+            detailFailures, missingLocal, applicationShops, unverified, otherBrands,
+            recovered, rateLimited, authorizationFailures,
+            created: result.created, updated: result.updated, unchanged: result.unchanged,
+            error: [
+              detailFailures ? `${detailFailures} unconfirmed across the application` : '',
+              authorizationFailures ? `${authorizationFailures} without authorization (10101)` : '',
+              missingLocal ? `${missingLocal} local stores not confirmed for this brand` : '',
+            ].filter(Boolean).join(' · ') || undefined,
           });
-          successful++;
-          if (result.detailFailures === 0) complete++;
+          if (success) successful++;
+          if (verified) complete++;
         } else {
           let storeDetailFailures = 0;
           if (brand._count.shops === 0) {
-            const storeResult = await this.catalog.syncBrandStores(brand.id, ensureActive);
+            const storeResult = await this.catalog.syncBrandStores(brand.id, ensureActive, session);
             storeDetailFailures = storeResult.detailFailures;
           }
-          const result = await this.catalog.syncBrandMenus(brand.id, undefined, ensureActive);
+          const result = await this.catalog.syncBrandMenus(brand.id, undefined, ensureActive, storeDetailFailures > 0);
           await ensureActive();
           totalShops += result.totalShops;
           totalItems += result.totalItems;
-          const success = result.shopsSucceeded > 0 || result.totalShops === 0;
+          const success = result.shopsSucceeded > 0 || (result.totalShops === 0 && !storeDetailFailures);
           logs.push({
             brandId: brand.id,
             brandName: brand.brandName,
@@ -157,25 +203,28 @@ export class AutoFetchProcessor extends WorkerHost {
           continue;
         }
         const existing = logs.find(log => log.brandId === brand.id);
-        if (existing) existing.error = (error as Error).message;
-        else logs.push({ brandId: brand.id, brandName: brand.brandName, success: false, shops: 0, items: 0, error: (error as Error).message });
-        this.logger.error(`${execution.pool.kind} fetch failed for ${brand.brandName}: ${(error as Error).message}`);
+        const message = fetchMessage(error);
+        if (existing) existing.error = message;
+        else logs.push({ brandId: brand.id, brandName: brand.brandName, success: false, shops: 0, items: 0, error: message });
+        this.logger.error(`${execution.pool.kind} fetch failed for ${brand.brandName}: ${message}`);
       }
     }
 
     const allCancelled = brands.length > 0 && cancelled === brands.length;
     const status = countryCancelled || allCancelled
       ? 'cancelled'
-      : complete === brands.length
+      : targetCount > 0 && complete === targetCount
         ? 'done'
         : successful > 0 ? 'partial_success' : 'failed';
-    const firstError = logs.find(log => log.error)?.error;
+    const firstError = !brands.length || brands.length < targetCount
+      ? 'No eligible linked application for one or more requested brands'
+      : logs.find(log => log.error)?.error;
     await this.prisma.autoFetchExecution.updateMany({
       where: { id: executionId, status: 'running' },
       data: {
         status,
         finishedAt: new Date(),
-        brandsSucceeded: successful,
+        brandsSucceeded: stores ? complete : successful,
         totalShops,
         totalItems,
         progressPercent: 100,
@@ -223,7 +272,7 @@ export class AutoFetchProcessor extends WorkerHost {
     if (!job?.data.executionId) return;
     await this.prisma.autoFetchExecution.updateMany({
       where: { id: job.data.executionId, status: { in: ['pending', 'running'] } },
-      data: { status: 'failed', finishedAt: new Date(), progressPercent: 100, errorMessage: error.message },
+      data: { status: 'failed', finishedAt: new Date(), progressPercent: 100, errorMessage: fetchMessage(error) },
     });
   }
 }

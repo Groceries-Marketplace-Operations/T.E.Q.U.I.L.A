@@ -13,6 +13,14 @@ import { DIDI_BASE, getAuthToken, parseJsonKeepingIds } from '../queue/handlers/
 import { ListStoreCrHistoryDto } from './dto/list-store-cr-history.dto';
 import { classifyOrder, monitoringWindow, monitoringMinute } from './completion-rate.util';
 import { closureDestination, operationalDay, storeCrDecision } from './store-cr.util';
+import { openingFailure, verifyOpening } from './auto-open-verification';
+
+function closureFailure(code: string | undefined, fallback: string) {
+  if (code === '10101' || code === 'HTTP 401' || code === 'HTTP 403') return 'Autorización de tienda rechazada (' + code + '). Revisar vínculo con la aplicación.';
+  if (code === '10005' || code === 'HTTP 429') return 'Límite temporal de consultas de DiDi (' + code + ').';
+  if (/^HTTP (408|5\d\d)$/.test(code ?? '')) return 'Respuesta temporal de DiDi (' + code + ').';
+  return fallback;
+}
 
 const readyApplication = { deletedAt: null, orderWebhookCreatedAt: { not: null }, orderWebhookTokenHash: { not: null }, orderWebhookDisabledAt: null };
 type Order = { orderId: string; status: number; createdTime: Date | null; terminalTime: Date | null };
@@ -317,23 +325,25 @@ export class StoreCrService {
   }
 
   async processPending(now = new Date()) {
-    // A process may have died after the write reached DiDi. Keep unknown results
-    // blocking Auto Open, and retry only the idempotent OFF request in this day.
+    // A process may have died after the write reached DiDi. Protect the store
+    // and require a current, positive OPEN reading before any further OFF.
     await this.prisma.storeCrClosure.updateMany({ where: { status: 'closing', updatedAt: { lt: new Date(now.getTime() - 120_000) } },
       data: { status: 'unknown', error: 'Cierre interrumpido; resultado remoto sin confirmar' } });
-    await this.prisma.storeCrClosure.updateMany({ where: { status: 'unknown', attempts: { gte: 3 }, notificationStatus: 'waiting' },
+    await this.prisma.storeCrClosure.updateMany({ where: { status: { in: ['failed', 'unknown'] }, attempts: { gte: 3 },
+      blockedUntil: { gt: now }, notificationStatus: 'waiting' },
       data: { notificationStatus: 'pending' } });
     await this.prisma.storeCrClosure.updateMany({ where: { status: 'unknown', blockedUntil: { lte: now }, notificationStatus: 'waiting' },
       data: { notificationStatus: 'pending' } });
-    await this.prisma.storeCrClosure.updateMany({ where: { status: { in: ['pending', 'failed'] }, blockedUntil: { lte: now } },
+    await this.prisma.storeCrClosure.updateMany({ where: { status: { in: ['pending', 'failed'] }, blockedUntil: { lte: now }, attempts: { lt: 3 } },
       data: { status: 'expired', error: 'El día operativo terminó antes de confirmar el cierre' } });
-    if (!monitoringWindow(now, 'store')) return;
+    if (!monitoringWindow(now, 'store') || pools.orders.pressured) return;
     const pending = await this.prisma.storeCrClosure.findMany({ where: { status: { in: ['pending', 'failed', 'unknown'] },
       attempts: { lt: 3 }, blockedUntil: { gt: now } }, orderBy: { createdAt: 'asc' }, take: 20, select: { id: true, brandId: true } });
     // Parallel requests for the same brand would compete for the same exclusive
     // lock and could consume a retry without reaching the provider.
     const queue = pending.slice();
     while (queue.length) {
+      if (pools.orders.pressured) break;
       const first = queue.shift()!;
       const other = queue.findIndex(row => row.brandId !== first.brandId);
       const batch = other === -1 ? [first] : [first, ...queue.splice(other, 1)];
@@ -343,7 +353,7 @@ export class StoreCrService {
   }
 
   async close(id: string, prepared?: { proof: StallProof; token: string }) {
-    const row = await this.prisma.storeCrClosure.findUnique({ where: { id } });
+    const row = await this.prisma.storeCrClosure.findUnique({ where: { id }, include: { shop: { select: { shopId: true } } } });
     if (!row || !['pending', 'failed', 'unknown'].includes(row.status) || row.attempts >= 3 || row.blockedUntil <= new Date()) return;
     const attempt = row.attempts + 1;
     const expected = { id, status: row.status, attempts: row.attempts, updatedAt: row.updatedAt };
@@ -357,6 +367,11 @@ export class StoreCrService {
       const stall = stallEvidence(row.orderIds);
       // For crash recovery or a new attempt, never reuse a past status check.
       const proof = stall && (prepared?.proof ?? await verifyStall(token, stall, row.appShopId, row.operationalStart));
+      if (pools.orders.pressured) return;
+      const readback = row.status !== 'pending' || row.attempts > 0
+        ? await verifyOpening({ shopId: row.shop.shopId, appShopId: row.appShopId }, token) : null;
+      const checkedAt = Date.now();
+      if (pools.orders.pressured) return;
       // A crash during authentication or detail checks cannot have issued an OFF.
       // Claim only once ready and only if the same decision is still current.
       const claim = await this.prisma.storeCrClosure.updateMany({ where: expected,
@@ -369,12 +384,20 @@ export class StoreCrService {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(CAST(${row.brandId} AS text), 0))`;
         const owned = await tx.storeCrClosure.findFirst({ where: { id, status: 'closing', attempts: attempt } });
         if (!owned) return;
-        const shop = await tx.shop.findFirst({ where: { id: row.shopId, appShopId: row.appShopId, deletedAt: null, brandId: row.brandId,
+        const shop = await tx.shop.findFirst({ where: { id: row.shopId, shopId: row.shop.shopId, appShopId: row.appShopId, deletedAt: null, brandId: row.brandId,
           brand: { deletedAt: null, crAutoClosureEnabled: true, applicationId: row.applicationId, application: readyApplication } }, include: { brand: true } });
         const time = new Date();
         if (!shop || !this.destination() || !monitoringWindow(time, 'store') || row.blockedUntil <= time
           || operationalDay(shop.brand.country, time).start.getTime() !== row.operationalStart.getTime()) {
-          await tx.storeCrClosure.update({ where: { id }, data: { status: priorUnknown ? 'unknown' : 'suppressed', error: 'Configuración, aplicación o día operativo ya no permite cerrar' } });
+          await tx.storeCrClosure.update({ where: { id }, data: { status: priorUnknown ? 'unknown' : 'suppressed',
+            notificationStatus: priorUnknown && attempt >= 3 ? 'pending' : 'waiting',
+            error: 'Configuración, aplicación o día operativo ya no permite cerrar' } });
+          return;
+        }
+        if (readback?.outcome === 'closed') {
+          // An observation cannot prove that Tequila's earlier request caused the closure.
+          await tx.storeCrClosure.update({ where: { id }, data: { status: 'observed_closed', closedAt: null,
+            error: null, notificationStatus: 'pending' } });
           return;
         }
         const orders = await tx.completionRateOrder.findMany({ where: { applicationId: row.applicationId,
@@ -384,7 +407,17 @@ export class StoreCrService {
         const evidence = proof && monitoringMinute(time) && await this.currentStall(tx, shop, proof, row);
         if (decision.reason !== 'closure_requested' && !evidence) {
           await tx.storeCrClosure.update({ where: { id }, data: { status: priorUnknown ? 'unknown' : 'suppressed',
+            notificationStatus: priorUnknown && attempt >= 3 ? 'pending' : 'waiting',
             error: stall ? 'La tienda ya no cumple la regla de pedidos sin avance' : `Revalidación: ${decision.reason}` } });
+          return;
+        }
+        if (readback && (readback.outcome !== 'opened' || Date.now() - checkedAt > 10_000)) {
+          const problem = readback.reason === 'identity' ? 'La identidad de la tienda no coincide.'
+            : closureFailure(readback.code, 'No se confirmó que la tienda esté abierta.');
+          await tx.storeCrClosure.update({ where: { id }, data: {
+            status: priorUnknown ? 'unknown' : 'failed', notificationStatus: attempt >= 3 ? 'pending' : 'waiting',
+            error: problem + ' No se repitió la solicitud de cierre.',
+          } });
           return;
         }
         // Leave room for the bounded provider write and commit in the 25s lease.
@@ -394,23 +427,25 @@ export class StoreCrService {
         const response = await fetch(`${DIDI_BASE}/v1/shop/shop/setStatus`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ auth_token: token, biz_status: 2, auto_switch: 2 }), signal: AbortSignal.timeout(8_000), redirect: 'error' });
         const body = parseJsonKeepingIds(await response.text());
-        if (response.status >= 500) throw new Error('Ambiguous provider response');
+        if (response.status >= 500 || response.status === 408) throw new Error('Ambiguous provider response');
         const confirmed = response.ok && body.errno === 0;
         // An explicit provider error is a failed request; a missing errno is ambiguous.
         if (response.ok && typeof body.errno !== 'number') throw new Error('Invalid provider response');
         await tx.storeCrClosure.update({ where: { id }, data: {
           status: confirmed ? 'closed' : priorUnknown ? 'unknown' : 'failed', closedAt: confirmed ? new Date() : null,
-          error: confirmed ? null : `DiDi rechazó el cierre (HTTP ${response.status}, errno ${Number(body.errno) || 'desconocido'})`,
+          error: confirmed ? null : closureFailure([401, 403, 429].includes(response.status) ? 'HTTP ' + response.status : String(body.errno),
+            `DiDi rechazó el cierre (HTTP ${response.status}, errno ${Number(body.errno) || 'desconocido'})`),
           ...attempted,
           notificationStatus: confirmed || attempt >= 3 ? 'pending' : 'waiting',
         } });
       }, { maxWait: 5_000, timeout: 25_000 });
-    } catch {
+    } catch (error) {
       await this.prisma.storeCrClosure.updateMany({ where: claimed ? { id, status: 'closing', attempts: attempt } : expected, data: {
         ...(!claimed && { attempts: { increment: 1 } }),
         ...attempted,
         status: attempted || priorUnknown ? 'unknown' : 'failed',
-        error: attempted || priorUnknown ? 'Resultado remoto sin confirmar; Auto Open permanece bloqueado hasta terminar el día operativo' : 'No fue posible autenticar o preparar el cierre',
+        error: attempted ? 'Resultado remoto sin confirmar. Auto Open permanece bloqueado hasta terminar el día operativo.'
+          : closureFailure(openingFailure(error, 'auth').code, 'No fue posible autenticar o preparar el cierre.'),
         notificationStatus: attempt >= 3 ? 'pending' : 'waiting',
       } });
     }
@@ -426,7 +461,11 @@ export class StoreCrService {
       const claimed = await this.prisma.storeCrClosure.updateMany({ where: { id: row.id, notificationStatus: row.notificationStatus, notificationAttempts: row.notificationAttempts },
         data: { notificationStatus: 'sending', notificationAttempts: { increment: 1 }, notificationUpdatedAt: new Date() } });
       if (!claimed.count) continue;
-      const title = row.status === 'closed' ? '🔴 Cierre automático confirmado' : row.status === 'unknown' ? '⚠️ Cierre automático sin confirmar' : '⚠️ Cierre automático fallido';
+      const title = row.status === 'closed' ? '🔴 Cierre automático confirmado'
+        : row.status === 'observed_closed' ? '🔴 DiDi reportó la tienda cerrada. No se repitió el cierre'
+        : row.status === 'unknown' ? '⚠️ Cierre automático sin confirmar' : '⚠️ Cierre automático fallido';
+      const exhausted = ['failed', 'unknown'].includes(row.status) && row.attempts >= 3
+        ? '\nSe agotaron los 3 intentos. Verifica el estado en DiDi antes de actuar.' : '';
       const frontend = this.config.get<string>('FRONTEND_URL')?.replace(/\/$/, '');
       const streak = row.consecutiveLimit > 0 && (row.consecutiveCount ?? 0) >= row.consecutiveLimit;
       const stall = stallEvidence(row.orderIds);
@@ -435,7 +474,7 @@ export class StoreCrService {
       const rate = row.completed + row.cancelled ? row.completionRate.toFixed(2) + '%' : 'Sin pedidos finalizados';
       const text = `${title} — ${row.brandName}\nMotivo: ${reason}\n\n${row.shopName} (${row.appShopId})\nCR: ${rate} · Umbral: ${row.threshold}%\nÓrdenes: ${row.completed + row.cancelled} · Completadas: ${row.completed} · Canceladas: ${row.cancelled}\nDía operativo desde: ${row.operationalStart.toISOString()}\nProtección de Auto Open hasta: ${row.blockedUntil.toISOString()}\n${row.error ?? ''}${frontend ? `\nHistorial: ${frontend}/integrations/completion-rate?brandId=${row.brandId}` : ''}`;
       try {
-        const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(10_000), redirect: 'error' });
+        const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: text + exhausted }), signal: AbortSignal.timeout(10_000), redirect: 'error' });
         if (!response.ok) throw new Error('D-Chat rejected');
         await this.prisma.storeCrClosure.update({ where: { id: row.id }, data: { notificationStatus: 'sent', notifiedAt: new Date(), notificationUpdatedAt: new Date() } });
       } catch {

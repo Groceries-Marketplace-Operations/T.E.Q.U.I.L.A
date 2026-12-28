@@ -9,9 +9,14 @@ function identifier(value: unknown): string {
 
 // The directory is application-wide. Only the detail can establish ownership.
 export function verifiedShopBrand(shop: ShopSyncMapping, detail: Record<string, unknown>): string | null {
-  if (detail.shop_id != null && identifier(detail.shop_id) !== shop.shopId) return null;
-  if (detail.app_shop_id != null && identifier(detail.app_shop_id) !== shop.appShopId) return null;
-  const brandId = identifier(detail.brand_id);
+  for (const value of [detail.shop_id, detail.shopId]) {
+    if (value != null && identifier(value) !== shop.shopId) return null;
+  }
+  for (const value of [detail.app_shop_id, detail.appShopId]) {
+    if (value != null && identifier(value) !== shop.appShopId) return null;
+  }
+  const brandId = identifier(detail.brand_id ?? detail.brandId);
+  if (detail.brandId != null && identifier(detail.brandId) !== brandId) return null;
   return /^[1-9]\d*$/.test(brandId) ? brandId : null;
 }
 

@@ -5,7 +5,7 @@ import { ConfigService } from '@nestjs/config';
 import { encrypt } from '../src/common/crypto.util';
 import { StoreCrService, summarizeStoreOrders } from '../src/integrations/store-cr.service';
 import { operationalDay, storeCrDecision, closureDestination, isCrClosureConflict } from '../src/integrations/store-cr.util';
-import { StoreOpeningGuardService } from '../src/integrations/store-opening-guard.service';
+import { OpeningTargetChanged, StoreOpeningGuardService } from '../src/integrations/store-opening-guard.service';
 import { CompletionRateService } from '../src/integrations/completion-rate.service';
 import { validate } from 'class-validator';
 import { UpdateCompletionRateDto } from '../src/integrations/dto/update-completion-rate.dto';
@@ -54,7 +54,7 @@ function harness(initialStatus = 'pending') {
     shop: { findFirst: async () => brand.crAutoClosureEnabled ? shop : null },
     completionRateOrder: { findMany: async () => orders },
     storeCrClosure: {
-      findUnique: async () => ({ ...row }),
+      findUnique: async () => ({ ...row, shop: { shopId: shop.shopId } }),
       findFirst: async ({ where }: any) => matches(row, where) ? { ...row } : null,
       findMany: async ({ where }: any) => matches(row, where) ? [{ ...row }] : [],
       update: async ({ data }: any) => update(data),
@@ -73,6 +73,7 @@ function fakeDidi(h: ReturnType<typeof harness>, result: 'ok' | 'reject' | 'time
     const url = String(input);
     if (url.includes('/authtoken/refresh')) return new Response(JSON.stringify({ errno: 0, data: { refresh_token: 'r' } }));
     if (url.includes('/authtoken/get')) return new Response(JSON.stringify({ errno: 0, data: { auth_token: 't' } }));
+    if (url.includes('/shop/detail')) return Response.json({ errno: 0, data: { shop_id: '123', app_shop_id: 's1', biz_status: 1 } });
     h.writes.push({ url, body: JSON.parse(String(init?.body)) });
     if (result === 'timeout') throw new Error('timeout');
     return new Response(JSON.stringify({ errno: result === 'ok' ? 0 : 10001 }));
@@ -250,6 +251,76 @@ test('provider rejection retries at most three times and never reports a confirm
   } finally { global.fetch = originalFetch; restore(); }
 });
 
+test('a previous OFF is reconciled by identity and state before deciding whether a second POST is safe', async () => {
+  const restore = clock(), originalFetch = global.fetch;
+  try {
+    for (const [detail, status] of [
+      [{ shop_id: '123', app_shop_id: 's1', biz_status: 2 }, 'observed_closed'],
+      [{ shop_id: '123', app_shop_id: 'wrong', biz_status: 1 }, 'unknown'],
+      [{ shop_id: 'wrong', app_shop_id: 's1', biz_status: 1 }, 'unknown'],
+      [{ shop_id: '123', app_shop_id: 's1', biz_status: 9 }, 'unknown'],
+      [null, 'unknown'],
+    ] as const) {
+      const h = harness();
+      global.fetch = fakeDidi(h, 'timeout');
+      await h.service.close('closure');
+      const provider = fakeDidi(h);
+      let reads = 0;
+      global.fetch = async (input, init) => {
+        if (!String(input).includes('/shop/detail')) return provider(input, init);
+        reads++;
+        assert.equal(h.row.status, 'unknown');
+        return Response.json({ errno: detail ? 0 : 10005, data: detail });
+      };
+      await h.service.close('closure');
+      assert.equal(h.row.status, status);
+      assert.equal(h.row.closedAt, null);
+      assert.equal(reads, 1);
+      assert.equal(h.writes.length, 1);
+      if (status === 'observed_closed') {
+        await h.service.close('closure');
+        assert.equal(h.row.notificationStatus, 'pending');
+        assert.equal(h.writes.length, 1);
+        assert.equal(reads, 1);
+      }
+    }
+  } finally { global.fetch = originalFetch; restore(); }
+});
+
+test('three authorization failures and temporary limits notify once without disclosing provider responses', async () => {
+  const restore = clock(), originalFetch = global.fetch;
+  try {
+    for (const [errno, expected] of [[10101, /Autorización/], [10005, /Límite temporal/]] as const) {
+      const h = harness();
+      const notices: string[] = [];
+      let attempts = 0;
+      global.fetch = async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/closures') {
+          notices.push(JSON.parse(String(init?.body)).text);
+          return Response.json({});
+        }
+        assert.equal(url.pathname, '/v1/auth/authtoken/refresh');
+        attempts++;
+        return Response.json({ errno, errmsg: 'untrusted provider response' });
+      };
+      for (let n = 0; n < 4; n++) await h.service.close('closure');
+      assert.equal(attempts, 3);
+      assert.equal(h.row.status, 'failed');
+      assert.equal(h.row.notificationStatus, 'pending');
+      h.row.notificationStatus = 'waiting'; // Also repair a missed final notification on the normal sweep.
+      await h.service.processPending(NOW);
+      await h.service.notify();
+      await h.service.notify();
+      assert.equal(attempts, 3);
+      assert.equal(notices.length, 1);
+      assert.match(notices[0], expected);
+      assert.match(notices[0], /agotaron los 3 intentos/);
+      assert.doesNotMatch(notices[0], /untrusted provider response/);
+    }
+  } finally { global.fetch = originalFetch; restore(); }
+});
+
 test('ambiguous provider timeout remains protected and a later explicit rejection cannot erase that uncertainty', async () => {
   const restore = clock(), originalFetch = global.fetch, h = harness();
   global.fetch = fakeDidi(h, 'timeout');
@@ -321,16 +392,18 @@ test('disabled configuration, recovered CR, only unresolved orders or a changed 
   } finally { global.fetch = originalFetch; restore(); }
 });
 
-test('Auto Open permit blocks pending, confirmed and uncertain closures until the operational day ends', async () => {
+test('Auto Open blocks pending, failed, confirmed, observed and uncertain closures until day end', async () => {
   const restore = clock();
   let calls = 0;
   const closure: any = { shopId: 'shop', status: 'closed', operationalStart: new Date('2026-10-29T10:00:00Z'), blockedUntil: new Date('2026-10-30T10:00:00Z') };
-  const tx: any = { $executeRaw: async () => 1, shop: { findUnique: async () => ({ id: 'shop', shopId: '123', brandId: 'brand' }) },
+  const tx: any = { $executeRaw: async () => 1, $queryRaw: async () => [{ id: 'shop' }],
     storeEmergency: { findFirst: async () => null }, storeCrClosure: { findFirst: async ({ where }: any) => matches(closure, where) ? closure : null } };
   const guard = new StoreOpeningGuardService({ $transaction: (fn: any) => fn(tx) } as any);
-  const permit = () => guard.withOpeningPermit({ shopId: 'shop', operation: 'auto_open', execute: async () => { calls++; } });
+  const permit = () => guard.withOpeningPermit({ shopId: 'shop', operation: 'auto_open',
+    expected: { shopId: '123', appShopId: 's1', brandId: 'brand', applicationId: 'app', appId: '12345' },
+    execute: async () => { calls++; } });
   try {
-    for (const status of ['pending', 'closing', 'closed', 'unknown']) {
+    for (const status of ['pending', 'closing', 'closed', 'unknown', 'failed', 'observed_closed']) {
       closure.status = status;
       await assert.rejects(permit, error => isCrClosureConflict(error));
     }
@@ -339,6 +412,35 @@ test('Auto Open permit blocks pending, confirmed and uncertain closures until th
     await permit();
     assert.equal(calls, 1, 'Auto Open can open when protection expires; closure service never opens');
   } finally { restore(); }
+});
+
+test('Auto Open rechecks every token binding after the brand lock, rejects a move and never follows it', async () => {
+  const expected = { brandId: 'b', applicationId: 'app', appId: '654', shopId: '123', appShopId: '001' };
+  let live = { ...expected };
+  const calls: string[] = [];
+  const tx = {
+    $executeRaw: async () => calls.push('lock'),
+    storeEmergency: { findFirst: async () => null },
+    storeCrClosure: { findFirst: async () => null },
+    $queryRaw: async (sql: TemplateStringsArray, ...values: string[]) => {
+      calls.push('check');
+      assert.match(sql.join('?'), /FOR SHARE OF s, b, a NOWAIT/);
+      assert.match(sql.join('?'), /s.deleted_at IS NULL AND b.deleted_at IS NULL AND a.deleted_at IS NULL/);
+      assert.deepEqual(values, ['store', '123', '001', 'b', 'app', '654']);
+      return Object.values(live).every(id => values.includes(id)) ? [{ id: 'store' }] : [];
+    },
+  };
+  const guard = new StoreOpeningGuardService({ $transaction: (fn: (tx: unknown) => Promise<unknown>) => fn(tx) } as never);
+  const permit = () => guard.withOpeningPermit({ shopId: 'store', operation: 'auto_open', expected,
+    execute: async () => calls.push('post') });
+  for (const field of Object.keys(expected)) {
+    live = { ...expected, [field]: 'changed' };
+    await assert.rejects(permit(), OpeningTargetChanged);
+    assert.deepEqual(calls.splice(0), ['lock', 'lock', 'check']);
+  }
+  live = expected;
+  await permit();
+  assert.deepEqual(calls, ['lock', 'lock', 'check', 'post']);
 });
 
 test('closure notification retries without reissuing the close and labels uncertain outcomes accurately', async () => {

@@ -1,18 +1,25 @@
-import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit, Optional } from '@nestjs/common';
+import { StoreFreshnessService } from '../catalog/store-freshness.service';
 import { InjectQueue } from '@nestjs/bullmq';
-import { AutoFetchKind, Country, KaType } from '@prisma/client';
+import { AutoFetchKind, AutoFetchPool, Country, KaType } from '@prisma/client';
 import { Queue } from 'bullmq';
 import { JobPrismaService } from '../prisma/prisma.service';
 import { UpdateAutoFetchPoolDto } from './dto/update-auto-fetch-pool.dto';
 import { nextDailyRun, nextDailyRunFromTimes, timezoneForCountry } from './auto-fetch-time.util';
 
+const ORPHAN_GRACE_MS = 10 * 60_000;
+const MISSING_CONFIRMATION_MS = 2 * 60_000;
+const MISSING_BEFORE_START = 'Queue entry absent on repeated checks before the execution started';
+
 @Injectable()
 export class AutoFetchService implements OnModuleInit {
   private readonly logger = new Logger(AutoFetchService.name);
+  private readonly missingSince = new Map<string, number>();
 
   constructor(
     private readonly prisma: JobPrismaService,
     @InjectQueue('auto-fetch') private readonly queue: Queue,
+    @Optional() private readonly freshness?: StoreFreshnessService,
   ) {}
 
   async onModuleInit() {
@@ -66,9 +73,11 @@ export class AutoFetchService implements OnModuleInit {
       }),
     ]);
 
+    const coverage = kind === 'stores' ? await this.freshness?.summary() : undefined;
     return pools.map(pool => {
       const settings = new Map(pool.brandSettings.map(setting => [setting.brandId, setting]));
-      const countryBrands = brands.filter(brand => brand.country === pool.country);
+      const countryBrands = brands.filter(brand => brand.country === pool.country)
+        .map(brand => ({...brand, freshness: coverage?.get(brand.id)}));
       const kaBrands = countryBrands
         .filter(brand => brand.kaType === KaType.KA)
         .map(brand => ({
@@ -170,8 +179,21 @@ export class AutoFetchService implements OnModuleInit {
     });
   }
 
+  async checks(poolId: string, brandId: string) {
+    const {pool,brand} = await this.getPoolAndBrand(poolId, brandId);
+    if (pool.kind !== 'stores' || !this.freshness) throw new NotFoundException('Store checks unavailable');
+    if (brand.kaType === KaType.CKA && !(await this.prisma.autoFetchPoolBrand.findUnique({
+      where: {poolId_brandId: {poolId, brandId}},
+    }))?.manuallyIncluded) throw new NotFoundException('Brand not included');
+    return this.freshness.details(brandId);
+  }
+
   async runNow(id: string) {
     return this.createExecution(id, [], 'manual');
+  }
+
+  async runScheduled(poolId: string, scheduledFor: Date) {
+    return this.createExecution(poolId, [], 'scheduled', scheduledFor);
   }
 
   async runBrand(poolId: string, brandId: string) {
@@ -192,28 +214,23 @@ export class AutoFetchService implements OnModuleInit {
       orderBy: { createdAt: 'desc' },
     });
     if (!execution) throw new BadRequestException('There is no active country execution to stop');
-    if (execution.status === 'pending') {
-      return this.prisma.autoFetchExecution.update({
-        where: { id: execution.id },
-        data: {
-          status: 'cancelled',
-          cancelRequested: true,
-          finishedAt: new Date(),
-          currentBrand: null,
-          errorMessage: 'Stopped manually at country level',
-        },
+    const pending = await this.prisma.autoFetchExecution.updateMany({
+      where: { id: execution.id, status: 'pending' },
+      data: {
+        status: 'cancelled',
+        cancelRequested: true,
+        finishedAt: new Date(),
+        currentBrand: null,
+        errorMessage: 'Stopped manually at country level',
+      },
+    });
+    if (!pending.count) {
+      await this.prisma.autoFetchExecution.updateMany({
+        where: { id: execution.id, status: 'running' },
+        data: { cancelRequested: true, errorMessage: 'Country stop requested; finishing the current safe operation' },
       });
     }
-    const stopped = await this.prisma.autoFetchExecution.update({
-      where: { id: execution.id },
-      data: { cancelRequested: true, errorMessage: 'Country stop requested; finishing the current safe operation' },
-    });
-    if (await this.hasActiveWorker(execution.id)) return stopped;
-    return this.finishOrphanedExecution(
-      execution.id,
-      true,
-      'Stopped manually; the queue worker was no longer active',
-    );
+    return this.prisma.autoFetchExecution.findUnique({ where: { id: execution.id } });
   }
 
   async stopBrand(poolId: string, brandId: string) {
@@ -224,17 +241,10 @@ export class AutoFetchService implements OnModuleInit {
     });
     if (!execution) throw new BadRequestException('There is no active execution for this pool');
     if (!execution.cancelledBrandIds.includes(brandId)) {
-      await this.prisma.autoFetchExecution.update({
-        where: { id: execution.id },
+      await this.prisma.autoFetchExecution.updateMany({
+        where: { id: execution.id, status: { in: ['pending', 'running'] }, NOT: { cancelledBrandIds: { has: brandId } } },
         data: { cancelledBrandIds: { push: brandId } },
       });
-    }
-    if (!(await this.hasActiveWorker(execution.id))) {
-      await this.finishOrphanedExecution(
-        execution.id,
-        true,
-        'Brand stop requested, but the queue worker was no longer active; execution cancelled',
-      );
     }
     return { executionId: execution.id, brandId, stopRequested: true };
   }
@@ -278,64 +288,113 @@ export class AutoFetchService implements OnModuleInit {
     return { pool, brand };
   }
 
-  private async createExecution(poolId: string, requestedBrandIds: string[], trigger: string) {
-    const pool = await this.findOne(poolId);
-    const active = await this.prisma.autoFetchExecution.findFirst({
-      where: { poolId, status: { in: ['pending', 'running'] } },
-      select: { id: true },
+  private scheduleAfter(pool: AutoFetchPool, lastRunAt: Date) {
+    const nextRunAt = pool.kind === 'menu' && pool.executionTimes.length
+      ? nextDailyRunFromTimes(lastRunAt, pool.executionTimes, pool.timezone)
+      : nextDailyRun(lastRunAt, pool.executionHour, pool.executionMinute, pool.timezone);
+    return { lastRunAt, nextRunAt };
+  }
+
+  private async createExecution(poolId: string, requestedBrandIds: string[], trigger: string, scheduledFor?: Date) {
+    // Manual requests and cron replicas share this short reservation. Never hold a SQL lock during Redis I/O.
+    const reservation = await this.prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM auto_fetch_pool WHERE id = ${poolId}::uuid FOR UPDATE`;
+      const pool = await tx.autoFetchPool.findUnique({ where: { id: poolId } });
+      if (!pool) throw new NotFoundException('Auto fetch pool not found');
+      if (scheduledFor && (!pool.active || pool.nextRunAt.getTime() !== scheduledFor.getTime()
+        || scheduledFor.getTime() > Date.now())) return null;
+
+      const active = await tx.autoFetchExecution.findFirst({
+        where: { poolId, status: { in: ['pending', 'running'] } },
+        select: { id: true },
+      });
+      if (active) {
+        if (scheduledFor) return null;
+        throw new BadRequestException('This pool already has an execution pending or running');
+      }
+      if (scheduledFor) {
+        // A worker can finish even if the producer lost its Redis reply or the schedule update failed.
+        const previous = await tx.autoFetchExecution.findFirst({
+          where: { poolId, trigger: 'scheduled', createdAt: { gte: scheduledFor } },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true, startedAt: true, status: true, errorMessage: true },
+        });
+        if (previous && (previous.startedAt || previous.status !== 'failed' || previous.errorMessage !== MISSING_BEFORE_START)) {
+          await tx.autoFetchPool.update({
+            where: { id: poolId }, data: this.scheduleAfter(pool, previous.createdAt),
+          });
+          return null;
+        }
+      }
+      const execution = await tx.autoFetchExecution.create({ data: { poolId, trigger, requestedBrandIds } });
+      return { pool, execution };
     });
-    if (active) throw new BadRequestException('This pool already has an execution pending or running');
-    const execution = await this.prisma.autoFetchExecution.create({
-      data: { poolId, trigger, requestedBrandIds },
-    });
+    if (!reservation) return null;
+    const { pool, execution } = reservation;
+    // A lost reply is ambiguous. Preserve pending until the worker starts or reconciliation verifies absence.
     await this.queue.add(`fetch-${pool.kind}`, { executionId: execution.id }, {
       jobId: execution.id,
       attempts: 1,
       removeOnComplete: 100,
       removeOnFail: 100,
     });
+    if (scheduledFor) {
+      await this.prisma.autoFetchPool.updateMany({
+        where: { id: poolId, active: true, nextRunAt: scheduledFor },
+        data: this.scheduleAfter(pool, new Date()),
+      });
+    }
     return execution;
   }
 
-  private async hasActiveWorker(executionId: string) {
-    const job = await this.queue.getJob(executionId);
-    return job ? (await job.getState()) === 'active' : false;
+  private async orphanEvidence(id: string) {
+    try {
+      const job = await this.queue.getJob(id);
+      if (!job) {
+        const now = Date.now();
+        const firstMiss = this.missingSince.get(id);
+        if (firstMiss === undefined) this.missingSince.set(id, now);
+        return firstMiss !== undefined && now - firstMiss >= MISSING_CONFIRMATION_MS ? 'missing' : null;
+      }
+      this.missingSince.delete(id);
+      const state = await job.getState();
+      return state === 'completed' || state === 'failed' ? state : null;
+    } catch {
+      this.missingSince.delete(id);
+      this.logger.warn('Could not verify Auto Fetch queue state; execution retained');
+      return null;
+    }
   }
 
-  private async finishOrphanedExecution(
-    executionId: string,
-    cancelled: boolean,
-    errorMessage: string,
-  ) {
-    await this.prisma.autoFetchExecution.updateMany({
-      where: { id: executionId, status: 'running' },
-      data: {
-        status: cancelled ? 'cancelled' : 'failed',
-        cancelRequested: cancelled,
-        finishedAt: new Date(),
-        progressPercent: 100,
-        currentBrand: null,
-        errorMessage,
+  async reconcileOrphanedExecutions() {
+    const cutoff = new Date(Date.now() - ORPHAN_GRACE_MS);
+    const candidates = await this.prisma.autoFetchExecution.findMany({
+      where: {
+        status: { in: ['pending', 'running'] }, finishedAt: null, createdAt: { lte: cutoff },
+        OR: [{ startedAt: null }, { startedAt: { lte: cutoff } }],
       },
+      select: { id: true, status: true, startedAt: true, cancelRequested: true },
     });
-    return this.prisma.autoFetchExecution.findUnique({ where: { id: executionId } });
-  }
-
-  private async reconcileOrphanedExecutions() {
-    const running = await this.prisma.autoFetchExecution.findMany({
-      where: { status: 'running' },
-      select: { id: true, cancelRequested: true },
-    });
-    for (const execution of running) {
-      if (await this.hasActiveWorker(execution.id)) continue;
-      await this.finishOrphanedExecution(
-        execution.id,
-        execution.cancelRequested,
-        execution.cancelRequested
-          ? 'Stopped manually; orphaned execution reconciled during backend startup'
-          : 'Execution interrupted because its queue worker was no longer active',
-      );
-      this.logger.warn(`Reconciled orphaned auto fetch execution ${execution.id}`);
+    const ids = new Set(candidates.map(row => row.id));
+    for (const id of this.missingSince.keys()) if (!ids.has(id)) this.missingSince.delete(id);
+    for (const execution of candidates) {
+      const evidence = await this.orphanEvidence(execution.id);
+      if (!evidence) continue;
+      const neverStarted = execution.status === 'pending' && !execution.startedAt && evidence === 'missing';
+      const result = await this.prisma.autoFetchExecution.updateMany({
+        where: { ...execution, finishedAt: null },
+        data: {
+          status: execution.cancelRequested ? 'cancelled' : 'failed',
+          finishedAt: new Date(),
+          progressPercent: 100,
+          currentBrand: null,
+          errorMessage: execution.cancelRequested
+            ? 'Stopped manually; queue worker no longer active'
+            : neverStarted ? MISSING_BEFORE_START : `Queue job ${evidence} without a final execution result`,
+        },
+      });
+      this.missingSince.delete(execution.id);
+      if (result.count) this.logger.warn(`Reconciled orphaned auto fetch execution ${execution.id} (${evidence})`);
     }
   }
 
