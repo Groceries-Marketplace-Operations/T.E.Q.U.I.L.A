@@ -341,6 +341,10 @@ test('encrypted hours history lasts 15 days without extending the 24h review dea
     await assert.rejects(review.download(id,'special',peer),/unavailable/);
     await assert.rejects(review.download(id,'weekly',admin),/unavailable/);
     await assert.rejects(review.download('../special','special',admin),/unavailable/);
+    for(const invalid of ['../'+id, '..\\'+id, id+'.bin', id+'/../'+id]) {
+      assert.equal(await review.available(invalid),false);
+      await assert.rejects(review.download(invalid,'special',admin),/unavailable/);
+    }
     const day=86_400_000;
     assert.equal(hoursApprovalExpiresAt(id),t+day);
     Date.now=()=>t+day;
