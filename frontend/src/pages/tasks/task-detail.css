@@ -19,6 +19,28 @@
 .hours-retry-panel > div { flex: 1 1 280px; min-width: 0; }
 .hours-retry-ids { overflow-wrap: anywhere; font-family: var(--font-mono); }
 
+.store-hours-export { margin-bottom: 16px; padding: 16px 18px; }
+.store-hours-export__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: .9rem;
+}
+.store-hours-export dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  gap: 12px;
+  margin: 12px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.store-hours-export dt { color: var(--text-muted); font-size: .77rem; }
+.store-hours-export dd { margin: 3px 0 0; font-size: 1.15rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.store-hours-export .task-partial-result { margin: 12px 0 0; }
+.store-hours-export .task-partial-result p:first-child { margin-top: 0; }
+
 .task-steps-card {
   overflow: hidden;
   padding: 0;

@@ -81,8 +81,80 @@ async function fixture(t: TestContext, stores: Store[]) {
     assert.equal(result.storedShops, pairs.length);
     return pairs;
   }
-  return { run, report, syncs };
+  return { run, report, syncs, detailsSeen: () => detailsSeen };
 }
+
+test('the same store reads export a filterable calendar with local shifts and closures only for the verified brand', async t => {
+  const closed = { bizHoliday: '2026-12-25', restAllDay: true, bizTime: [] };
+  const { run, detailsSeen } = await fixture(t, [
+    ['0012', { brand_id: A, name: 'Tienda Centro', city_name: 'Monterrey',
+      biz_day_time: [{ biz_day: [5, 6], biz_time: [{ begin: '08:00', end: '22:00' }] }],
+      biz_holiday_time: [
+        { biz_holiday: '2026-12-26', rest_all_day: 0,
+          biz_time: [{ begin: '11:00', end: '23:59' }, { begin: '00:00', end: '03:00' }] },
+        closed, closed,
+      ] }],
+    ['0022', { brand_id: B, name: 'Other brand', biz_holiday_time: [closed] }],
+    ['0023', { brandId: A, name: 'Norte', bizHolidayTime: [
+      { bizHoliday: '2027-01-01', restAllDay: false, bizTime: [{ begin: '00:00', end: '24:00' }] },
+    ], bizDayTime: [{ bizDay: [5], bizTime: [{ begin: '09:00', end: '18:00' }] }] }],
+  ]);
+  const result = await run(A) as { fileKey: string; specialHours: unknown };
+  assert.equal(detailsSeen(), 3);
+  assert.deepEqual(result.specialHours, { dates: 3, closedDates: 1, withDates: 2, empty: 0, unavailable: 0, needsReview: 0 });
+  const book = new Workbook();
+  await book.xlsx.readFile(join('uploads', 'exports', result.fileKey));
+  assert.deepEqual(book.worksheets.map(s => s.name), ['Tiendas', 'Días especiales']);
+  const [weekly, special] = book.worksheets;
+  assert.equal(weekly.columnCount, 17);
+  assert.equal(weekly.getCell('O2').value, '08:00-22:00');
+  assert.equal(weekly.getCell('B2').value, '0012');
+  assert.equal(special.views[0].state, 'frozen');
+  assert.equal(special.autoFilter, 'A2:H5');
+  assert.equal(special.rowCount, 5);
+  assert.equal(special.getCell('A3').value, 'Tienda Centro');
+  assert.deepEqual(special.getCell('B3').value, new Date('2026-12-25T00:00:00Z'));
+  assert.equal(special.getCell('C3').value, 'Cerrada todo el día');
+  assert.equal(special.getCell('D3').text, '');
+  assert.deepEqual(special.getCell('B4').value, new Date('2026-12-26T00:00:00Z'));
+  assert.equal(special.getCell('D4').value, '00:00–03:00 / 11:00–23:59');
+  assert.equal(special.getCell('E4').value, '08:00-22:00');
+  assert.equal(special.getCell('G4').value, '0012');
+  assert.equal(special.getCell('H4').value, shopId(0));
+  assert.equal(special.getCell('H4').numFmt, '@');
+  assert.equal(special.getCell('D5').value, '00:00–24:00');
+  assert.equal(special.getCell('E5').value, '09:00-18:00');
+  assert.equal(special.getCell('H5').value, shopId(2));
+});
+
+test('missing, empty and invalid calendars remain distinct without losing valid dates or affecting inventory status', async t => {
+  const { run, detailsSeen } = await fixture(t, [
+    ['001', { brand_id: A, biz_holiday_time: [] }],
+    ['002', { brand_id: A }],
+    ['003', { brand_id: A, biz_holiday_time: [
+      { biz_holiday: '2026-12-23', rest_all_day: 1 },
+      { biz_holiday: '2026-12-24', rest_all_day: 1 },
+      { bizHoliday: '2026-12-24', restAllDay: false, bizTime: [{ begin: '08:00', end: '20:00' }] },
+      { bizHoliday: '2026-12-25', restAllDay: false, bizTime: [] },
+      { bizHoliday: '2026-02-31', restAllDay: true }, null,
+    ] }],
+    ['004', { brand_id: A, biz_holiday_time: 'malformed' }],
+  ]);
+  const result = await run(A) as { fileKey: string; specialHours: unknown; partial: boolean };
+  assert.equal(detailsSeen(), 4);
+  assert.equal(result.partial, false);
+  assert.deepEqual(result.specialHours, { dates: 1, closedDates: 1, withDates: 1, empty: 1, unavailable: 1, needsReview: 2 });
+  const book = new Workbook();
+  await book.xlsx.readFile(join('uploads', 'exports', result.fileKey));
+  const sheet = book.getWorksheet('Días especiales')!;
+  assert.equal(sheet.getCell('C3').value, 'Sin fechas especiales');
+  assert.equal(sheet.getCell('C4').value, 'Sin datos de DiDi');
+  assert.equal(sheet.getCell('C5').value, 'Cerrada todo el día');
+  assert.deepEqual(sheet.getCell('B6').value, new Date('2026-12-24T00:00:00Z'));
+  for (const i of [6, 7, 8, 9]) assert.equal(sheet.getCell('C' + i).value, 'Revisar calendario');
+  assert.equal(sheet.getCell('B8').value, null);
+  assert.equal(sheet.rowCount, 9);
+});
 
 test('store export waits for details and scopes both the catalog and XLSX to each brand in a shared app', async t => {
   const { report, syncs } = await fixture(t, [

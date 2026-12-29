@@ -10,6 +10,7 @@ import { hasPermission } from '../../auth/permissions';
 import { creationCopy, creationError, creationScope, useCreationCatalog } from './taskCreation';
 import { useT, useLang } from '../../i18n';
 import { hoursLabel } from './hours-ui';
+import { exportsStoreHours } from './store-hours-export';
 import type { TaskType, FormField, Brand, Shop, FileValidationResult } from '../../types';
 import { downloadTaskTemplate } from '../../utils/downloadTaskTemplate';
 import './new-task.css';
@@ -1102,6 +1103,9 @@ export default function NewTaskPage() {
                 </>}
                 {selectedTT.description && (
                   <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>{selectedTT.description}</p>
+                )}
+                {selectedTT.stepDefinitions?.some(exportsStoreHours) && (
+                  <p className="form-hint" style={{ marginTop: 8 }}>{t('pages.newTask.storeHoursExport')}</p>
                 )}
                 <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap', alignItems: 'center' }}>
                   {selectedTT.section && (

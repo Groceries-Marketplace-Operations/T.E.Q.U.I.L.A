@@ -1,7 +1,8 @@
 import { strict as assert } from 'node:assert';
-import * as fs from 'node:fs/promises';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { Workbook } from 'exceljs';
 import { HandlerProcessor, type BrandShopSyncInput, type HandlerContext } from '../src/queue/handler.processor';
 import { exportShopList } from '../src/queue/handlers/export-shop-list.handler';
 
@@ -17,9 +18,13 @@ function exportFixture(t: TestContext, entries = [mapping], total = entries.leng
   const notes: string[] = [];
   const writes: BrandShopSyncInput[][] = [];
   const requests: string[] = [];
-  let files = 0;
-  t.mock.method(fs, 'mkdir', async () => {});
-  t.mock.method(Object.getPrototypeOf(new Workbook().xlsx), 'writeFile', async () => { files++; });
+  const cwd = process.cwd();
+  const dir = mkdtempSync(join(tmpdir(), 'export-inventory-'));
+  process.chdir(dir);
+  t.after(() => {
+    process.chdir(cwd);
+    rmSync(dir, { recursive: true, force: true });
+  });
   t.mock.method(globalThis, 'setTimeout', (fn: () => void) => { queueMicrotask(fn); return 1; });
   t.mock.method(globalThis, 'fetch', async (input: string) => {
     const { pathname, searchParams } = new URL(input);
@@ -52,7 +57,8 @@ function exportFixture(t: TestContext, entries = [mapping], total = entries.leng
       return { total: shops.length, created: 0, updated: shops.length };
     },
   };
-  return { ctx: ctx as HandlerContext, notes, writes, requests, files: () => files };
+  return { ctx: ctx as HandlerContext, notes, writes, requests,
+    files: () => readdirSync(dir, { recursive: true }).filter(file => file.toString().endsWith('.xlsx')).length };
 }
 
 test('export validates the entire directory before reading any detail or writing a file', async t => {

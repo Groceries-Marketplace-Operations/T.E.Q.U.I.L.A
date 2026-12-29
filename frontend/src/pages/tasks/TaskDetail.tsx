@@ -6,9 +6,10 @@ import Modal from '../../components/ui/Modal';
 import StatusBadge from '../../components/ui/StatusBadge';
 import { tasksApi } from '../../api';
 import { useAuth } from '../../auth/AuthContext';
-import { useT, useLang } from '../../i18n';
+import { intlLocaleForLang, useT, useLang } from '../../i18n';
 import { hoursLabel } from './hours-ui';
 import { partialTaskResult } from './partial-task-result';
+import { storeHoursExport } from './store-hours-export';
 import { hoursRetryState } from './hours-retry';
 import { HoursFailureDetails, HoursRetryBadge, HoursRetryPanel } from './HoursRetry';
 import type { Task, StepInstance, StepStatus, FormValue, Account } from '../../types';
@@ -568,6 +569,11 @@ export default function TaskDetail() {
   });
   const retryFailure = retry && partialResults.length === 1 && partialResults[0].result.kind === 'hours'
     ? partialResults[0].result : undefined;
+  const storeReports = steps.flatMap(step => {
+    const summary = storeHoursExport(step);
+    return summary ? [{ id: step.id, summary }] : [];
+  });
+  const formatCount = (n: number) => n.toLocaleString(intlLocaleForLang(lang));
   const completedBrandResults = steps.flatMap(step => {
     const result = createBrandCompletionResult(step.result);
     return step.status === 'done' && isCreateBrandStep(task, step) && result
@@ -600,6 +606,34 @@ export default function TaskDetail() {
         {err && !action && <div className="error-banner" style={{ marginBottom: 16 }}>{err}</div>}
 
         {retry && <HoursRetryPanel key={task.id + retry.phase} task={task} retry={retry} result={retryFailure} />}
+
+        {storeReports.map(({ id: stepId, summary }) => (
+          <section key={stepId} className="card store-hours-export">
+            <div className="store-hours-export__header">
+              <strong>{t('pages.taskDetail.storeHoursSheet')}</strong>
+              <button className="btn btn-sm btn-primary" onClick={() => handleDownload(stepId, 'xlsx')}>
+                ↓ {t('pages.taskDetail.downloadStoreHours')}
+              </button>
+            </div>
+            <dl>
+              {(['withDates', 'empty', 'dates', 'closedDates'] as const).map(key => (
+                <div key={key}>
+                  <dt>{t(`pages.taskDetail.storeHours.${key}`)}</dt>
+                  <dd>{formatCount(summary[key])}</dd>
+                </div>
+              ))}
+            </dl>
+            {(summary.unavailable > 0 || summary.needsReview > 0) && (
+              <aside className="task-partial-result" role="status">
+                <AlertIcon />
+                <div>
+                  {summary.unavailable > 0 && <p>{t('pages.taskDetail.storeHours.unavailable', { count: formatCount(summary.unavailable) })}</p>}
+                  {summary.needsReview > 0 && <p>{t('pages.taskDetail.storeHours.needsReview', { count: formatCount(summary.needsReview) })}</p>}
+                </div>
+              </aside>
+            )}
+          </section>
+        ))}
 
         {!retryFailure && partialResults.map(({ stepId, number, result }) => (
           <aside key={stepId} className="task-partial-result" role="status">
@@ -736,7 +770,7 @@ export default function TaskDetail() {
                           </button>
                         </div>
                       )}
-                      {s.status === 'done' && (
+                      {s.status === 'done' && !storeReports.some(report => report.id === s.id) && (
                         (s.result as { fileKey?: string } | null)?.fileKey
                         || (isCreateStoresStep(task, s) && isCreateStoresCompletionResult(s.result))
                         || (isCreateBrandStep(task, s) && !!createBrandCompletionResult(s.result))
