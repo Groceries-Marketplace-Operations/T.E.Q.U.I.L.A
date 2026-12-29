@@ -13,7 +13,7 @@ import { JwtUser } from '../auth/types/jwt-user.interface';
 import { BUSINESS_HOURS_HANDLER } from './business-hours';
 import { BUSINESS_HOURS_PERMISSION, isBusinessHoursPilot } from './task-type-access';
 import { HOURS_FILE_LIMIT } from './special-hours';
-import { HoursReviewService } from './special-hours-review.service';
+import { hoursApprovalExpiresAt, HoursReviewService } from './special-hours-review.service';
 import { TaskValidationService } from './task-validation.service';
 import { HoursCatalogService } from './hours-catalog.service';
 import { SpecialHoursService } from './special-hours.service';
@@ -32,6 +32,17 @@ export class SpecialHoursController {
     const task = await this.validation.assertTaskTypeAccess(type,user);
     if (!isBusinessHoursPilot(task)) {
       throw new BadRequestException('Select a business hours task.');
+    }
+  }
+
+  // The two single-brand forms also save encrypted copies. Only the read-only
+  // review routes accept these forms. Preview and scheduling stay pilot-only.
+  private async checkReviewAccess(type:string,user:JwtUser) {
+    const task = await this.validation.assertTaskTypeAccess(type,user);
+    const [step] = task.stepDefinitions;
+    if (task.stepDefinitions.length !== 1 || step.executionType !== 'automatic' ||
+        ![BUSINESS_HOURS_HANDLER, 'schedule_update_dates', 'schedule_update_permanent'].includes(step.handler?.name ?? '')) {
+      throw new NotFoundException('Select a business hours task.');
     }
   }
 
@@ -55,7 +66,7 @@ export class SpecialHoursController {
 
   @Get('reviews')
   async list(@Param('taskTypeId',ParseUUIDPipe) type:string, @CurrentUser() user:JwtUser, @Res() response:Response) {
-    await this.checkScheduleAccess(type,user);
+    await this.checkReviewAccess(type,user);
     response.setHeader('Cache-Control','private, no-store');
     response.json(await this.reviews.list(type,user));
   }
@@ -63,7 +74,7 @@ export class SpecialHoursController {
   @Get('reviews/:id')
   async original(@Param('taskTypeId',ParseUUIDPipe) type:string, @Param('id') id:string,
     @CurrentUser() user:JwtUser, @Res() response:Response) {
-    await this.checkScheduleAccess(type,user);
+    await this.checkReviewAccess(type,user);
     const {name,bytes} = await this.reviews.download(id,type,user);
     response.setHeader('Cache-Control','private, no-store');
     response.setHeader('X-Content-Type-Options','nosniff');
@@ -132,6 +143,9 @@ export class SpecialHoursController {
   async timing(@Param('taskTypeId',ParseUUIDPipe) type:string, @CurrentUser() user:JwtUser,
     @Param('id') id:string, @Body('scheduleAt') scheduleAt?:string, @Body('timeZone') timeZone?:string) {
     await this.checkScheduleAccess(type,user);
+    if (hoursApprovalExpiresAt(id)<=Date.now()) {
+      throw new BadRequestException('The preview expired or the store data changed. Upload the file again.');
+    }
     const {name,bytes}=await this.reviews.download(id,type,user);
     const plan=await this.hours.preview(type,user,{originalname:name,buffer:bytes} as Express.Multer.File,{scheduleAt,timeZone});
     return {...plan,reviewId:id};

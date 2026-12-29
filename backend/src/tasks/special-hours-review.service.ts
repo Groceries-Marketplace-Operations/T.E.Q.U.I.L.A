@@ -7,9 +7,11 @@ import { join } from 'node:path';
 import { JwtUser } from '../auth/types/jwt-user.interface';
 import { decrypt, encrypt } from '../common/crypto.util';
 
-const TTL = 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const archiveId = /^\d{13}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-export const hoursFileExpiresAt = (id:string) => Number(id.slice(0,13)) + TTL;
+// Both clocks start at the original upload. Retaining evidence never renews a submission.
+export const hoursApprovalExpiresAt = (id:string) => Number(id.slice(0,13)) + DAY_MS;
+export const hoursFileExpiresAt = (id:string) => Number(id.slice(0,13)) + 15 * DAY_MS;
 type FileUser = Pick<JwtUser,'id'|'roles'>;
 const missing = () => new NotFoundException('This file is unavailable or has expired.');
 type ReviewMeta = {
@@ -103,9 +105,11 @@ export class HoursReviewService implements OnModuleInit, OnModuleDestroy {
 
   async list(typeId:string,user:JwtUser) {
     const all = await this.entries();
+    const bodies = new Set(all.filter(f=>f.isFile() && f.name.endsWith('.bin')).map(f=>f.name));
     const files = [];
     for (const entry of all) {
       if (!entry.isFile() || !entry.name.startsWith('.') || !entry.name.endsWith('.meta')) continue;
+      if (!bodies.has(entry.name.slice(0,-5)+'.bin')) continue;
       const item = await this.allowed(entry.name.slice(1,-5),typeId,user);
       if (item) files.push(item);
     }
@@ -113,15 +117,12 @@ export class HoursReviewService implements OnModuleInit, OnModuleDestroy {
   }
 
   async download(id:string,typeId:string,user:FileUser,ownerOnly=false) {
-    if (!archiveId.test(id) || hoursFileExpiresAt(id)<=Date.now()) throw missing();
-    const files = await this.entries();
-    const index = files.find(entry=>entry.isFile() && entry.name==='.'+id+'.meta');
-    const body = files.find(entry=>entry.isFile() && entry.name==='.'+id+'.bin');
-    if (!index || !body) throw missing();
-    const meta = await this.allowed(index.name.slice(1,-5),typeId,user,ownerOnly);
+    // Point lookups avoid listing the entire 15-day archive for every request detail.
+    if (!await this.available(id)) throw missing();
+    const meta = await this.allowed(id,typeId,user,ownerOnly);
     if (!meta) throw missing();
     try {
-      const data = await readFile(join(this.dir,body.name));
+      const data = await readFile(join(this.dir,'.'+id+'.bin'));
       const cipher = createDecipheriv('aes-256-gcm',Buffer.from(this.key,'hex'),data.subarray(0,12));
       cipher.setAAD(Buffer.from(id));
       cipher.setAuthTag(data.subarray(-16));

@@ -40,7 +40,11 @@ Upload the workbook to preview the results. Tequila skips rows for well-formed S
 
 When you confirm, Tequila checks your permission to create the task in Operations again and verifies each brand’s integration and each store’s eligibility.
 
-Under **Recent files · 24 hours**, the uploader and authorized administrators can download the original valid file from the task where it was uploaded. This includes previews. A saved file does not mean that an update was sent. Review copies are encrypted and expire 24 hours after upload. Cleanup runs at startup and every minute. Task execution uses separate data.
+Under **Hours file history · 15 days**, the uploader and authorized administrators can download valid Excel files, including previews, from the same task type where they were uploaded. This also applies to the separate weekly and specific-day forms. The encrypted copies expire 15 days after upload. Cleanup runs at startup and every minute. Files already removed under the previous policy cannot be recovered.
+
+For a submitted request, authorized users can download its original Excel file from the request history during the same 15 days. Tequila can display the detailed preview while the original file, permissions and catalog still match. The request record and linked task results remain separate. Check the task for the outcome of an update.
+
+If approval is required, it must arrive within 24 hours of the original preview and before the scheduled time. Retaining a workbook for review does not extend that deadline or allow a stale submission.
 
 Use .xlsx files up to 5 MB, with up to 20,000 rows and 20,000 stores per schedule type. Special dates allow up to 366 dates per store and 100,000 resulting store periods.
 
@@ -48,7 +52,7 @@ Use .xlsx files up to 5 MB, with up to 20,000 rows and 20,000 stores per schedul
 
 After deploying the new handler, run `ops/enable-business-hours.sql` once against the intended database. It locates the section shared by the two existing schedules, registers a dedicated handler and adds the pilot task type without changing either existing task. To pause new submissions, deactivate the pilot task type only. The operating team can filter the task list by the pilot type to evaluate its performance.
 
-The optional brand examples are private encrypted snapshots kept under `uploads/.hours-examples`, separate from user uploads and the source repository. Upload reviews still expire after 24 hours.
+The optional brand examples are private encrypted snapshots kept under `uploads/.hours-examples`, separate from user uploads and the source repository.
 
 Store the comparison guides as `Tequila-Business-Hours-Guide.pdf` and `Tequila-Guia-de-horarios.pdf` in the same private directory. Users who can create a task in any of the three business hours forms can download either language from that form.
 

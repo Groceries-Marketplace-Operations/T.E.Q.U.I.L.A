@@ -38,7 +38,7 @@ const labels = {
   request: ['Solicitud', 'Request', '申请'],
   applicant: ['Solicitante', 'Requested by', '申请人'],
   fileDownload: ['Descargar Excel original', 'Download original Excel', '下载原始 Excel 文件'],
-  fileRetention: ['El Excel original se conserva 24 horas desde la carga.', 'The original Excel file is kept for 24 hours after upload.', '原始 Excel 文件自上传起保留 24 小时。'],
+  fileRetention: ['El Excel original se conserva 15 días desde la carga. Si se requiere aprobación, el plazo es de hasta 24 horas.', 'The original Excel file is kept for 15 days after upload. If approval is required, reviewers have up to 24 hours.', '原始 Excel 文件自上传起保留 15 天。如需审批，审批期限最长为 24 小时。'],
   fileUntil: ['Disponible hasta', 'Available until', '有效期至'],
   fileExpired: ['Excel vencido', 'Excel file expired', 'Excel 文件已过期'],
   fileUnavailable: ['Excel no disponible', 'Excel file unavailable', 'Excel 文件不可用'],

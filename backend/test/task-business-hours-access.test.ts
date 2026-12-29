@@ -1,13 +1,14 @@
 import 'reflect-metadata';
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { AccountRole, Prisma } from '@prisma/client';
 import { PERMISSIONS_KEY } from '../src/access-control/permissions.decorator';
 import { JwtUser } from '../src/auth/types/jwt-user.interface';
 import { TaskTypesController } from '../src/task-types/task-types.controller';
 import { TaskTypesService } from '../src/task-types/task-types.service';
 import { BUSINESS_HOURS_HANDLER } from '../src/tasks/business-hours';
+import { HoursApprovalService } from '../src/tasks/hours-approval.service';
 import { SpecialHoursController } from '../src/tasks/special-hours.controller';
 import { BUSINESS_HOURS_PERMISSION, isBusinessHoursPilot } from '../src/tasks/task-type-access';
 import { TaskValidationService } from '../src/tasks/task-validation.service';
@@ -31,6 +32,7 @@ const foreign = [
   { ...pilot, id: 'multiple', stepDefinitions: [...pilot.stepDefinitions, step('other')] },
   { ...pilot, id: 'duplicate', stepDefinitions: [...pilot.stepDefinitions, ...pilot.stepDefinitions] },
   { ...pilot, id: 'empty', stepDefinitions: [] },
+  { ...pilot, id: 'other', stepDefinitions: [step('other')] },
 ];
 const rows = [
   pilot, ...foreign,
@@ -164,4 +166,74 @@ test('a selected person can create the one restricted type without access to the
   grants.delete('tasks.create');
   grants.add('tasks.view');
   await assert.rejects(validation.assertTaskTypeAccess('weekly',user),ForbiddenException);
+});
+
+test('hours archives enforce the selected form and current permissions, including for legacy schedules',async()=>{
+  const {validation,grants}=harness(['tasks.create'],['operations']);
+  const calls:string[]=[];
+  const reviews={
+    list:async(type:string)=>{calls.push('list '+type);return [];},
+    download:async(_id:string,type:string)=>{calls.push('get '+type);return {name:'file.xlsx',bytes:Buffer.from('example')};},
+  };
+  const hours=new SpecialHoursController({} as never,reviews as never,validation,{} as never,{} as never);
+  const response={setHeader(){},json(){},attachment(){return this;},send(){}} as never;
+  for (const type of ['pilot','weekly','dates']) {
+    await hours.list(type,user,response);
+    await hours.original(type,'file',user,response);
+    if (type!=='pilot') await assert.rejects(hours.timing(type,user,'file'),BadRequestException);
+  }
+  for (const type of ['other','manual','empty','multiple','duplicate','paused']) {
+    await assert.rejects(hours.list(type,user,response),NotFoundException);
+    await assert.rejects(hours.original(type,'file',user,response),NotFoundException);
+  }
+  grants.delete('tasks.create');
+  grants.add(BUSINESS_HOURS_PERMISSION);
+  for (const type of ['weekly','dates']) {
+    await assert.rejects(hours.list(type,user,response),ForbiddenException);
+    await assert.rejects(hours.original(type,'file',user,response),ForbiddenException);
+  }
+  assert.deepEqual(calls,['list pilot','get pilot','list weekly','get weekly','list dates','get dates']);
+});
+
+test('the retained Excel permits historical review but cannot renew a submission or enable a decision after 24h',async t=>{
+  const createdAt=new Date('2026-12-01T12:00:00Z');
+  const id='552b8727-3fc8-4451-a956-6ad88359b352';
+  const reviewId=createdAt.getTime()+'-'+id;
+  const day=86_400_000;
+  const expiresAt=new Date(createdAt.getTime()+day);
+  const row={id,reviewId,createdAt,expiresAt,status:'pending',requesterId:'author',taskTypeId:'pilot',
+    fingerprint:'example',simulation:true,_count:{tasks:0}};
+  const db={
+    hoursApprovalRequest:{findFirst:async()=>row,findUnique:async()=>row},
+    hoursApprovalTask:{findMany:async()=>[]},
+    account:{findFirst:async({where}:{where:{id:string}})=>({id:where.id,roles:[],hoursApprovalMember:{mode:'reviewer'}})},
+  };
+  const hours={
+    prepare:async(_type:string,_actor:unknown,_file:unknown,_options:unknown,asOf?:Date)=>{
+      assert.equal(asOf,createdAt);
+      return {fingerprint:'example',simulation:true,issues:[],plans:[{}],skippedShops:[]};
+    },
+    previewGroups:()=>[{weekly:true},{weekly:false}],
+  };
+  const reviews={available:async()=>true,download:async()=>({name:'file.xlsx',bytes:Buffer.from('example')})};
+  const approval=new HoursApprovalService(db as never,hours as never,reviews as never);
+  const {validation}=harness([BUSINESS_HOURS_PERMISSION]);
+  const controller=new SpecialHoursController(hours as never,reviews as never,validation,{} as never,approval);
+  t.mock.timers.enable({apis:['Date'],now:expiresAt.getTime()});
+  await assert.rejects(controller.timing('pilot',user,reviewId),BadRequestException);
+  for (const mode of ['review','direct']) {
+    await assert.rejects(approval.submit('pilot',user,{} as never,'signature',reviewId,{},mode),ConflictException);
+  }
+  await assert.rejects(approval.approve(user,id),ConflictException);
+  const history=await approval.detail(user,id);
+  assert.equal(history.status,'expired');
+  assert.equal(history.canDecide,false);
+  assert.equal(history.groups.length,2);
+  assert.equal(history.fileAvailable,true);
+  assert.equal(history.fileExpiresAt.getTime(),createdAt.getTime()+15*day);
+  t.mock.timers.setTime(history.fileExpiresAt.getTime());
+  const expired=await approval.detail(user,id);
+  assert.equal(expired.fileAvailable,false);
+  assert.equal(expired.groups.length,0);
+  assert.match(expired.warning!,/15 days/);
 });
