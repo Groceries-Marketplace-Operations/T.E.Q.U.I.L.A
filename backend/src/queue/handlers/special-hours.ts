@@ -228,6 +228,9 @@ async function applyHours(ctx: HandlerContext, path: string, simulation: boolean
     return {simulation:true, total, simulated:total, success:0, unchanged:0, failed:0, failedShops:[]};
   }
 
+  // The credential is a decrypting getter. Resolve it just once per verified
+  // task, before consuming the single-use file, including across retry rounds.
+  const secret = app.appSecret;
   // Claim exactly once. Only this worker may replay a rejected request, never a stalled job.
   await claimHoursFile(path);
   const failedShops: Failure[] = [];
@@ -254,7 +257,7 @@ async function applyHours(ctx: HandlerContext, path: string, simulation: boolean
       stage = 'authenticate the store';
       if (!token) {
         try {
-          token = await getAuthToken(app.appId, app.appSecret, shop.appShopId, AbortSignal.timeout(30_000),
+          token = await getAuthToken(app.appId, secret, shop.appShopId, AbortSignal.timeout(30_000),
             {background:true, inventory:true});
         } catch (error) {
           if (error instanceof Error && error.message.endsWith('(errno=10005)')) {
