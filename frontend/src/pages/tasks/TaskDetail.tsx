@@ -9,6 +9,8 @@ import { useAuth } from '../../auth/AuthContext';
 import { useT, useLang } from '../../i18n';
 import { hoursLabel } from './hours-ui';
 import { partialTaskResult } from './partial-task-result';
+import { hoursRetryState } from './hours-retry';
+import { HoursFailureDetails, HoursRetryBadge, HoursRetryPanel } from './HoursRetry';
 import type { Task, StepInstance, StepStatus, FormValue, Account } from '../../types';
 import TaskNote from '../../components/tasks/TaskNote';
 import TaskPriorityBadge from '../../components/tasks/TaskPriorityBadge';
@@ -217,7 +219,7 @@ export default function TaskDetail() {
   const [manualAssignStep, setManualAssignStep] = useState<string | null>(null);
   const [manualAssignBpo, setManualAssignBpo] = useState('');
 
-  const { data: task, isLoading, isError } = useQuery<Task>({
+  const { data: task, dataUpdatedAt, isLoading, isError } = useQuery<Task>({
     queryKey: ['task', id],
     queryFn: () => tasksApi.get(id!).then(r => r.data),
     refetchInterval: 5000,
@@ -558,11 +560,14 @@ export default function TaskDetail() {
     </>
   );
 
+  const retry = hoursRetryState(task, dataUpdatedAt);
   const steps = [...(task.stepInstances ?? [])].sort((a, b) => (a.stepDefinition?.order ?? 0) - (b.stepDefinition?.order ?? 0));
   const partialResults = steps.flatMap((step, index) => {
     const result = partialTaskResult(step, task.taskType?.name);
     return result ? [{ stepId: step.id, number: index + 1, result }] : [];
   });
+  const retryFailure = retry && partialResults.length === 1 && partialResults[0].result.kind === 'hours'
+    ? partialResults[0].result : undefined;
   const completedBrandResults = steps.flatMap(step => {
     const result = createBrandCompletionResult(step.result);
     return step.status === 'done' && isCreateBrandStep(task, step) && result
@@ -580,7 +585,7 @@ export default function TaskDetail() {
             <p>{task.brand?.brandName} · {task.brand?.country}</p>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <StatusBadge status={task.status} />
+            {retry ? <HoursRetryBadge retry={retry} /> : <StatusBadge status={task.status} />}
             {canManualAssign ? (
               <select aria-label={t('taskTiming.priority')} className="form-select" value={task.priority ?? 'normal'}
                 onChange={event => void updatePriority(event.target.value as Task['priority'])}
@@ -594,21 +599,14 @@ export default function TaskDetail() {
 
         {err && !action && <div className="error-banner" style={{ marginBottom: 16 }}>{err}</div>}
 
-        {partialResults.map(({ stepId, number, result }) => (
+        {retry && <HoursRetryPanel key={task.id + retry.phase} task={task} retry={retry} result={retryFailure} />}
+
+        {!retryFailure && partialResults.map(({ stepId, number, result }) => (
           <aside key={stepId} className="task-partial-result" role="status">
             <AlertIcon />
             <div>
               <strong>{t('pages.taskDetail.partial', { step: String(number) })}</strong>
-              {result.kind === 'hours' ? <>
-                <p>{t('pages.taskDetail.partialHours', { failed: String(result.failed), total: String(result.total) })}</p>
-                {result.uncertain > 0 && <p><b>{t('pages.taskDetail.uncertainHours', { count: String(result.uncertain) })}</b></p>}
-                <p>{t('pages.taskDetail.verifyHours')}</p>
-                {!!result.rows.length && <details>
-                  <summary>{t('pages.taskDetail.failedRows')} · {result.rows.length}</summary>
-                  {!!result.uncertainRows.length && <p><b>{t('pages.taskDetail.uncertainRows')}</b> {result.uncertainRows.join(', ')}</p>}
-                  <p>{result.rows.join(', ')}</p>
-                </details>}
-              </> : <>
+              {result.kind === 'hours' ? <HoursFailureDetails result={result} /> : <>
                 {result.exported !== undefined && <p>{t('pages.taskDetail.exportCounts', {
                   exported: String(result.exported), stored: String(result.stored),
                 })}</p>}
@@ -658,7 +656,8 @@ export default function TaskDetail() {
                     <td className="task-step-name">{typeLabel(s.stepDefinition?.name ?? '—')}</td>
                     <td className="text-muted text-sm">{s.stepDefinition?.executionType?.replace('_', ' ') ?? '—'}</td>
                     <td>{s.assignedTo?.name ?? <span className="text-muted">—</span>}</td>
-                    <td>{partialResults.some(partial => partial.stepId === s.id)
+                    <td>{retry && steps.length === 1 ? <HoursRetryBadge retry={retry} />
+                      : s.status === 'done' && partialResults.some(partial => partial.stepId === s.id)
                       ? <span className="status s-partial_success">{t('pages.taskDetail.partialBadge')}</span>
                       : <StatusBadge status={s.status} />}</td>
                     <td className="text-sm" style={{ whiteSpace: 'nowrap' }}>

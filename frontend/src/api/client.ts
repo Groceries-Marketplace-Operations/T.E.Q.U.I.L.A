@@ -15,7 +15,7 @@ client.interceptors.request.use((config) => {
   if (token) config.headers.Authorization = `Bearer ${token}`;
   const method = config.method?.toUpperCase() ?? 'GET';
   // Business hours submissions create a review request before any tasks exist.
-  if (method === 'POST' && /\/tasks\/special-hours\/[^/]+\/(?:preview|template|confirm|reviews\/[^/]+\/timing)\/?(?:\?|$)/.test(config.url ?? '')) return config;
+  if (method === 'POST' && /\/tasks\/(?:special-hours\/[^/]+\/(?:preview|template|confirm|reviews\/[^/]+\/timing)|[^/]+\/retry-hours)\/?(?:\?|$)/.test(config.url ?? '')) return config;
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
     const mutation = mutationDescription(method, config.url ?? '');
     (config as typeof config & MascotRequestConfig).__mascotMutation = mutation;

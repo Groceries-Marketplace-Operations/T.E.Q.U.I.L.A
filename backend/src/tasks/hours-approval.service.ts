@@ -227,7 +227,7 @@ export class HoursApprovalService {
       total:status==='all'?pending+approved+rejected+expired+direct:counts[status as keyof typeof counts]};
   }
 
-  private async loadPlan(row:HoursApprovalRequest,asOf?:Date) {
+  async loadPlan(row:HoursApprovalRequest,asOf?:Date) {
     const {user}=await this.actor(this.prisma,row.requesterId);
     const copy=await this.reviews.download(row.reviewId,row.taskTypeId,user,true);
     const file={originalname:copy.name,buffer:copy.bytes} as Express.Multer.File;

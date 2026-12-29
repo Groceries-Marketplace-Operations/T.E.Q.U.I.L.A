@@ -4,6 +4,8 @@ import { stat } from 'fs/promises';
 import { join } from 'path';
 import { PrismaService } from '../prisma/prisma.service';
 import { TaskEngineService } from './task-engine.service';
+import { BUSINESS_HOURS_HANDLER } from './business-hours';
+import type { HoursProgress } from './hours-recovery';
 import { CreateTaskDto } from './dto/create-task.dto';
 import { JwtUser } from '../auth/types/jwt-user.interface';
 import { TaskValidationService } from './task-validation.service';
@@ -388,6 +390,21 @@ export class TasksService {
       this.prisma.task.findMany({ where, include: TASK_LIST_INCLUDE, orderBy: { createdAt: 'desc' }, skip, take: limit }),
       this.prisma.task.count({ where }),
     ]);
+    // Fetch only the compact live wait state for this page. Never hydrate
+    // notes, failure details or the workbook in a list query.
+    const active=data.filter(t=>t.status==='in_progress').map(t=>t.id);
+    if (active.length) {
+      const states=await this.prisma.$queryRaw<Array<{id:string; progress:HoursProgress}>>`
+        SELECT s.task_id AS id, (s.resultado->'hoursProgress') - 'shopIds' AS progress
+        FROM step_instance s JOIN hours_approval_task h ON h.task_id=s.task_id
+        WHERE s.task_id IN (${Prisma.join(active.map(id=>Prisma.sql`${id}::uuid`))})
+        AND s.estado='in_progress' AND s.resultado->'hoursProgress' IS NOT NULL`;
+      const live=new Map(states.map(s=>[s.id,s.progress]));
+      for (const task of data) {
+        const progress=live.get(task.id);
+        if (progress) Object.assign(task,{hoursRetry:{...progress,canRetry:false}});
+      }
+    }
     return { data, total, page, limit };
   }
 
@@ -987,6 +1004,10 @@ export class TasksService {
   }
 
   private async checkRetryPolicy(taskId:string,requester:JwtUser) {
+    if (await this.prisma.task.findFirst({where:{id:taskId,
+      taskType:{stepDefinitions:{some:{handler:{name:BUSINESS_HOURS_HANDLER}}}}},select:{id:true}})) {
+      throw new BadRequestException('Usa el reintento de tiendas pendientes en la tarea de horarios.');
+    }
     const restricted = await this.prisma.task.findFirst({
       where: {id:taskId, taskType:{submissionPolicy:{is:{restricted:true}},
         stepDefinitions:{some:{handler:{name:{in:['schedule_update_permanent','schedule_update_dates','schedule_update_business_hours']}}}}}},

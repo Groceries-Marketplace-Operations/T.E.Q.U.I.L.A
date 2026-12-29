@@ -14,6 +14,10 @@
 .task-partial-result p { margin: 3px 0 0; }
 .task-partial-result details { max-height: 12rem; overflow: auto; margin-top: 5px; }
 .task-partial-result summary { cursor: pointer; font-weight: 700; }
+.hours-retry-panel { align-items: center; flex-wrap: wrap; }
+.status.hours-retry-badge { text-transform: none; white-space: nowrap; }
+.hours-retry-panel > div { flex: 1 1 280px; min-width: 0; }
+.hours-retry-ids { overflow-wrap: anywhere; font-family: var(--font-mono); }
 
 .task-steps-card {
   overflow: hidden;

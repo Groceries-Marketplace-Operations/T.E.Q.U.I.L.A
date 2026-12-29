@@ -16,6 +16,8 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Permissions } from '../access-control/permissions.decorator';
+import { HoursRecoveryService } from './hours-recovery.service';
+import { BUSINESS_HOURS_PERMISSION } from './task-type-access';
 import { BlockStepDto } from './dto/block-step.dto';
 import { AssignStepDto } from './dto/assign-step.dto';
 import { BulkReassignTasksDto } from './dto/bulk-reassign-tasks.dto';
@@ -44,6 +46,7 @@ export class TasksController {
   constructor(
     private tasksService: TasksService,
     private taskValidation: TaskValidationService,
+    private hoursRecovery?: HoursRecoveryService,
   ) {}
 
   @Get()
@@ -206,8 +209,16 @@ export class TasksController {
 
   @Get(':id')
   @Roles(AccountRole.user, AccountRole.bpo, AccountRole.admin, AccountRole.super_admin, AccountRole.director)
-  findOne(@Param('id') id: string, @CurrentUser() u: JwtUser) {
-    return this.tasksService.findOne(id, { roles: u.roles, accountId: u.id, sectionId: u.sectionId });
+  async findOne(@Param('id') id: string, @CurrentUser() u: JwtUser) {
+    const task=await this.tasksService.findOne(id, { roles: u.roles, accountId: u.id, sectionId: u.sectionId });
+    return this.hoursRecovery!.detail(task,u);
+  }
+
+  @Post(':id/retry-hours')
+  @Permissions('tasks.create', BUSINESS_HOURS_PERMISSION)
+  @Roles(AccountRole.user, AccountRole.bpo, AccountRole.admin, AccountRole.super_admin, AccountRole.director)
+  retryHours(@Param('id',ParseUUIDPipe) id:string,@CurrentUser() u:JwtUser) {
+    return this.hoursRecovery!.retry(id,u);
   }
 
   @Post()

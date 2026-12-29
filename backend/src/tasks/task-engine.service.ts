@@ -234,6 +234,7 @@ export class TaskEngineService implements OnModuleInit, OnModuleDestroy {
     stepInstanceId: string,
     failureReason: StepFailureReason,
     note?: string,
+    handlerResult?: unknown,
   ): Promise<void> {
     const claimed = await this.prisma.$transaction(async tx => {
       const step = await this.claimStepMutation(tx, stepInstanceId);
@@ -249,6 +250,7 @@ export class TaskEngineService implements OnModuleInit, OnModuleDestroy {
         data: {
           status: StepStatus.failed,
           failureReason,
+          ...(handlerResult!==undefined && {result:handlerResult as Prisma.InputJsonValue}),
           note: note ?? null,
           completedAt: now,
           workedSeconds: (step.workedSeconds ?? 0) + currentPeriod,
@@ -437,7 +439,7 @@ export class TaskEngineService implements OnModuleInit, OnModuleDestroy {
     taskId: string,
     effect: () => Promise<
       | { status: 'completed'; result?: unknown; note?: string }
-      | { status: 'failed'; failureReason: StepFailureReason; note?: string }
+      | { status: 'failed'; failureReason: StepFailureReason; note?: string; result?: unknown }
     >,
   ): Promise<boolean> {
     const enrolled = !!this.storeOnboardingLifecycle
@@ -451,7 +453,7 @@ export class TaskEngineService implements OnModuleInit, OnModuleDestroy {
       if (outcome.status === 'completed') {
         await this.completeStep(stepInstanceId, outcome.result, outcome.note);
       } else {
-        await this.failStep(stepInstanceId, outcome.failureReason, outcome.note);
+        await this.failStep(stepInstanceId, outcome.failureReason, outcome.note, outcome.result);
       }
       return true;
     }
@@ -495,6 +497,7 @@ export class TaskEngineService implements OnModuleInit, OnModuleDestroy {
           data: {
             status: StepStatus.failed,
             failureReason: outcome.failureReason,
+            ...(outcome.result!==undefined && {result:outcome.result as Prisma.InputJsonValue}),
             note: outcome.note ?? null,
             completedAt: now,
             workedSeconds: (step.workedSeconds ?? 0) + currentPeriod,
@@ -529,6 +532,8 @@ export class TaskEngineService implements OnModuleInit, OnModuleDestroy {
 
   // Overridden by QueueModule to publish the job (avoids circular dep)
   emitAutoStep: (stepInstanceId: string, handlerId: string, taskId: string) => void = () => undefined;
+  enqueueHoursRetry: (stepId:string,taskId:string,recoveryId:string)=>Promise<void> =
+    async () => { throw new Error('Handler queue unavailable'); };
 
   // QueueModule checks whether the original/recovery Bull job is still live
   // before publishing. The activation epoch makes a later OFF -> ON cycle

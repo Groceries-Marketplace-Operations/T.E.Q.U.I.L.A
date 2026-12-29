@@ -1,5 +1,5 @@
 import { decrypt } from '../common/crypto.util';
-import { storeRead } from '../shops/didi-read-budget';
+import { DetailCooldownError, recordDetailLimit, recordDetailSuccess, storeRead } from '../shops/didi-read-budget';
 import { DIDI_BASE, fetchWithEndpointContext, parseJsonKeepingIds } from '../queue/handlers/didi-food.util';
 
 export type OpeningShop = { shopId: string; appShopId: string; name?: string | null };
@@ -76,8 +76,10 @@ export async function verifyOpening(shop: OpeningShop, token: string, appId?: st
       { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(8000) });
     const response = appId ? await storeRead(appId, 'detail', request) : await request();
     const text = await response.text();
-    if (response.status === 429) return { outcome: 'unverified', reason: 'detail', code: 'HTTP 429' };
-    const body = parseJsonKeepingIds(text);
+    const body = response.status === 429 ? null : parseJsonKeepingIds(text);
+    if (appId && (response.status === 429 || String(body?.errno) === '10005')) {
+      recordDetailLimit(appId, response.headers.get('retry-after'));
+    }
     if (!response.ok || body?.errno !== 0) {
       return { outcome: 'unverified', reason: 'detail', code: providerCode(body?.errno, response.status) };
     }
@@ -86,11 +88,13 @@ export async function verifyOpening(shop: OpeningShop, token: string, appId?: st
         String(d?.app_shop_id ?? d?.appShopId) !== shop.appShopId) {
       return { outcome: 'unverified', reason: 'identity' };
     }
+    if (appId) recordDetailSuccess(appId);
     const status = d.biz_status ?? d.bizStatus;
     if (status === 1 || status === '1') return { outcome: 'opened', reason: 'biz_open' };
     if (status === 2 || status === '2') return { outcome: 'closed', reason: 'biz_closed' };
     return { outcome: 'unverified', reason: 'unknown_status' };
-  } catch {
+  } catch (error) {
+    if (error instanceof DetailCooldownError) return { outcome: 'unverified', reason: 'detail', code: '10005' };
     return { outcome: 'unverified', reason: 'detail' };
   }
 }

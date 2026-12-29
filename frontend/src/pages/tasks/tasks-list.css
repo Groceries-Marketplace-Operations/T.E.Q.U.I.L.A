@@ -100,6 +100,7 @@
 .tasks-type-cell strong { display: block; color: var(--text-primary); font-size: .82rem; font-weight: 650; }
 .tasks-brand-cell small,
 .tasks-type-cell small,
+.tasks-status-cell small,
 .tasks-date-cell small { display: block; margin-top: 2px; color: var(--text-muted); font-size: .68rem; font-weight: 400; }
 .tasks-type-cell small { font-family: var(--font-mono); }
 .tasks-date-cell span { display: block; white-space: nowrap; }
