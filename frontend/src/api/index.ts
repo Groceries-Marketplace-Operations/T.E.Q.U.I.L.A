@@ -268,6 +268,7 @@ export const tasksApi = {
     limit: number;
   }>('/tasks/shop-options', { params }),
   get: (id: string) => client.get(`/tasks/${id}`),
+  retryHours: (id: string) => client.post<{ pending: number }>(`/tasks/${id}/retry-hours`),
   create: (data: object) => client.post('/tasks', data),
   updatePriority: (id: string, priority: import('../types').Task['priority']) =>
     client.patch(`/tasks/${id}/priority`, { priority }),

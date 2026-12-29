@@ -11,6 +11,8 @@ import { useAuth } from '../../auth/AuthContext';
 import { canStartTask } from '../../auth/permissions';
 import { useT, useLang } from '../../i18n';
 import { hoursLabel } from './hours-ui';
+import { HoursRetryBadge } from './HoursRetry';
+import { hoursRetryState } from './hours-retry';
 import type { Account, Country, Task, TaskStatus, Paginated } from '../../types';
 import TaskPriorityBadge from '../../components/tasks/TaskPriorityBadge';
 import './tasks-list.css';
@@ -140,9 +142,12 @@ export default function TasksList() {
     ...(createdByF && { createdById: createdByF }),
   };
 
-  const { data: result, isLoading } = useQuery<Paginated<Task>>({
+  const { data: result, dataUpdatedAt, isLoading } = useQuery<Paginated<Task>>({
     queryKey: ['tasks', params],
     queryFn: () => tasksApi.list(params).then(r => r.data as Paginated<Task>),
+    refetchInterval: query => query.state.data?.data.some(task =>
+      ['pending', 'in_progress'].includes(task.status) &&
+      (task.hoursRetry || task.taskType?.name === '🧪 Business Hours Update')) ? 15_000 : false,
   });
 
   const tasks = result?.data ?? [];
@@ -445,8 +450,9 @@ export default function TasksList() {
                   </div>
                 </td></tr>
               )}
-              {tasks.map(tk => (
-                <tr
+              {tasks.map(tk => {
+                const retry = hoursRetryState(tk, dataUpdatedAt);
+                return <tr
                   key={tk.id}
                   onClick={() => nav(`/tasks/${tk.id}`, { state: { taskListHref } })}
                 >
@@ -466,7 +472,9 @@ export default function TasksList() {
                     </Link>
                   </td>
                   <td className="tasks-type-cell"><strong>{typeLabel(tk.taskType?.name ?? '—')}</strong><small>{tk.id.slice(0, 8)}</small></td>
-                  <td><StatusBadge status={tk.status} /></td>
+                  <td className="tasks-status-cell">{retry
+                    ? <HoursRetryBadge retry={retry} compact />
+                    : <StatusBadge status={tk.status} />}</td>
                   <td><TaskPriorityBadge priority={tk.priority} /></td>
                   <td className="text-muted text-sm">{activeStepFor(tk) ?? '—'}</td>
                   <td className="text-sm" style={{ color: activeHumanStepsFor(tk).some(step => step.dueAt && new Date(step.dueAt) < new Date()) ? 'var(--red)' : 'var(--text-muted)' }}>
@@ -477,8 +485,8 @@ export default function TasksList() {
                   {canReassign && <td className="text-muted text-sm">{assignedBposFor(tk)}</td>}
                   <td className="text-muted">{tk.createdBy?.name ?? '—'}</td>
                   <td className="text-muted text-sm tasks-date-cell"><span>{new Date(tk.createdAt).toLocaleDateString()}</span><small>{new Date(tk.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</small></td>
-                </tr>
-              ))}
+                </tr>;
+              })}
             </tbody>
           </table>
           <Paginator page={page} total={total} limit={LIMIT} onChange={setPage} />

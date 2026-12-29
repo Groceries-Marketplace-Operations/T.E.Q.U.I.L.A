@@ -1,6 +1,8 @@
 import { readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { storeRead } from '../../shops/didi-read-budget';
+import {
+  DetailCooldownError, parseRetryAfterMs, recordDetailLimit, recordDetailSuccess, storeRead,
+} from '../../shops/didi-read-budget';
 import { decrypt } from '../../common/crypto.util';
 import { calendarDate, HoursChange, HoursGroup, normalizeHours, expandPeriods, todayInMexico } from '../../tasks/special-hours';
 import { localHoursSimulation, SIMULATED_HOURS_PREFIX } from '../../tasks/business-hours-schedule';
@@ -8,7 +10,71 @@ import type { WeeklyGroup, WeekDay } from '../../tasks/weekly-hours';
 import type { HandlerContext } from '../handler.processor';
 import { BATCH_SIZE, COOLDOWN_BATCH_MS, DIDI_BASE, getAuthToken, parseJsonKeepingIds, sleep } from './didi-food.util';
 
-const DETAIL_RETRY_MS = 61_000;
+const RETRY_ROUNDS_MS = [60_000, 120_000, 240_000];
+const MAX_AUTOMATIC_DELAY_MS = 300_000;
+type Endpoint = 'auth' | 'detail' | 'update';
+type Pending = { index: number; token?: string; verifyOnly: boolean };
+type Failure = {
+  shopId: string; rows: number[]; error: string;
+  retryable?: true; uncertain?: true; notBefore?: string;
+};
+
+class HoursLimit extends Error {
+  constructor(readonly endpoint: Endpoint, readonly code: string, readonly delayMs: number) {
+    super('DiDi rate limit ' + code);
+  }
+}
+
+async function readDetail(appId: string, token: string) {
+  try {
+    return await storeRead(appId, 'detail', async () => {
+      const res = await fetch(DIDI_BASE + '/v1/shop/shop/detail?auth_token=' + encodeURIComponent(token),
+        {redirect:'error', signal: AbortSignal.timeout(20_000)});
+      // Signal pressure before releasing the slot so queued jobs see the cooldown.
+      const body = await res.text();
+      const response = res.status === 429 ? null : parseJsonKeepingIds(body);
+      if (res.status === 429 || response?.errno === 10005 || response?.errno === '10005') {
+        const delay = recordDetailLimit(appId, res.headers.get('retry-after'));
+        throw new HoursLimit('detail', res.status === 429 ? 'HTTP 429' : '10005', delay);
+      }
+      if (!res.ok || response?.errno !== 0 || !response.data) throw new Error();
+      recordDetailSuccess(appId);
+      return response.data;
+    }, undefined, 'hours');
+  } catch (error) {
+    if (error instanceof DetailCooldownError) throw new HoursLimit('detail', '10005', error.retryAfterMs);
+    throw error;
+  }
+}
+
+async function sendHours(body: string) {
+  let status = 0;
+  try {
+    const res = await fetch(DIDI_BASE + '/v1/shop/shop/update', {
+      method:'POST', redirect:'error', headers:{'Content-Type':'application/json'},
+      signal: AbortSignal.timeout(30_000), body,
+    });
+    status = res.status;
+    const text = await res.text();
+    const reply = status === 429 ? null : parseJsonKeepingIds(text);
+    // Only explicit rate-limit rejections allow a fresh read-and-compare before another write.
+    if (status === 429 || (res.ok && (reply?.errno === 10005 || reply?.errno === '10005'))) {
+      throw new HoursLimit('update', status === 429 ? 'HTTP 429' : '10005',
+        parseRetryAfterMs(res.headers.get('retry-after')));
+    }
+    if (res.ok && reply?.errno === 0) return {accepted:true};
+    const code = Number.isInteger(reply?.errno) || typeof reply?.errno === 'string' ? String(reply.errno) : '';
+    if (status < 500 && status !== 408 && /^-?\d{1,10}$/.test(code) && Number(code) !== 0) {
+      return {accepted:false, rejection:'HTTP ' + status + ', errno ' + code};
+    }
+  } catch (error) {
+    if (error instanceof HoursLimit) throw error;
+    // Never expose raw transport errors. The server may have committed a timed out request.
+  }
+  return status >= 400 && status < 500 && status !== 408
+    ? {accepted:false, rejection:'HTTP ' + status}
+    : {accepted:false};
+}
 
 type Holiday = {bizHoliday: string; restAllDay: boolean; bizTime: Array<{begin:string;end:string}>};
 function holiday(change: HoursChange): Holiday {
@@ -87,7 +153,12 @@ function matchesWeek(current:unknown,week:WeekDay[]) {
 
 export async function runSpecialHours(ctx: HandlerContext, filename: string, expectedWeekly?: boolean) {
   const simulation = filename === SIMULATED_HOURS_PREFIX + ctx.taskId + '.enc';
-  if (!simulation && filename !== 'horarios-' + ctx.taskId + '.enc') {
+  const retryId = ctx.hoursRetryId;
+  const valid = ctx.manualHoursRetry
+    ? retryId && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(retryId)
+      && filename === 'horarios-' + ctx.taskId + '-' + retryId + '.enc'
+    : !retryId && (simulation || filename === 'horarios-' + ctx.taskId + '.enc');
+  if (!valid) {
     throw new Error('The task scope changed. Review the stores again.');
   }
   const path = join(process.cwd(),'uploads','.special-hours',filename);
@@ -157,120 +228,158 @@ async function applyHours(ctx: HandlerContext, path: string, simulation: boolean
     return {simulation:true, total, simulated:total, success:0, unchanged:0, failed:0, failedShops:[]};
   }
 
-  // Only live executions reach the existing DiDi client and its credentials.
-  const failedShops: Array<{shopId:string;rows:number[];error:string;uncertain?:true}> = [];
-  let unchanged = 0;
+  // The credential is a decrypting getter. Resolve it just once per verified
+  // task, before consuming the single-use file, including across retry rounds.
   const secret = app.appSecret;
-  // Consume the validated execution file exactly once. Even a stalled worker recovery
-  // cannot repeat a POST if the first worker stops after sending it. The original
-  // workbook is held separately for review.
+  // Claim exactly once. Only this worker may replay a rejected request, never a stalled job.
   await claimHoursFile(path);
+  const failedShops: Failure[] = [];
+  const total = group.shops.length;
+  const previousUncertain = new Set(ctx.uncertainHours);
+  let unchanged = 0;
+  let verifiedAfterUncertain = 0;
+  const limits = {auth:new Set<number>(), detail:new Set<number>(), update:new Set<number>()};
+  const recovered = {auth:new Set<number>(), detail:new Set<number>(), update:new Set<number>()};
+  const markRecovered = (endpoint: Endpoint, index: number) => {
+    if (limits[endpoint].has(index)) recovered[endpoint].add(index);
+  };
+  let pending: Pending[] = [];
+  let nextRetry = 0;
+  const reasons = new Set<string>();
 
-  const throttled = new Map<number,string>();
-  const limits = new Set<string>();
-  let recovered = 0;
-  let retryAfter = 0;
-  const visit = async (i: number, retryToken?: string) => {
-    const shop = group.shops[i];
-    let stage = weekly?'validate the weekly hours':'validate the dates';
-    let uncertain = false;
+  const visit = async ({index, token, verifyOnly}: Pending, round: number): Promise<void> => {
+    const shop = group.shops[index];
+    let stage = weekly ? 'validate the weekly hours' : 'validate the dates';
     try {
       const regular = 'week' in shop ? weeklyGroups(shop.week) : null;
       const changes = 'periods' in shop ? expandPeriods(shop.periods) : [];
       if (!weekly && (!changes.length || changes[0].date < todayInMexico())) throw new Error();
       stage = 'authenticate the store';
-      const token = retryToken ?? await getAuthToken(app.appId, secret, shop.appShopId, AbortSignal.timeout(30000), {background:true});
-      if (!token) throw new Error();
-      stage = 'read store details from DiDi';
-      const detail = await storeRead(app.appId, 'detail', () => fetch(DIDI_BASE + '/v1/shop/shop/detail?auth_token=' + encodeURIComponent(token),
-        { signal:AbortSignal.timeout(20000) }));
-      // HTTP 429 can have an empty or non-JSON response.
-      const body = await detail.text();
-      const response = detail.status === 429 ? null : parseJsonKeepingIds(body);
-      if (detail.status === 429 || response?.errno === 10005 || response?.errno === '10005') {
-        const code = detail.status === 429 ? 'HTTP 429' : '10005';
-        if (retryToken === undefined) {
-          limits.add(code);
-          throttled.set(i,token);
-          retryAfter = Date.now() + DETAIL_RETRY_MS;
-          return;
+      if (!token) {
+        try {
+          token = await getAuthToken(app.appId, secret, shop.appShopId, AbortSignal.timeout(30_000),
+            {background:true, inventory:true});
+        } catch (error) {
+          if (error instanceof Error && error.message.endsWith('(errno=10005)')) {
+            throw new HoursLimit('auth', '10005', 0);
+          }
+          throw error;
         }
-        stage = 'read store details after one retry (DiDi rate limit ' + code + ')';
-        throw new Error();
+        if (!token) throw new Error();
       }
-      if (!detail.ok || response?.errno !== 0 || !response.data) throw new Error();
-      const data = response.data;
+      markRecovered('auth', index);
+      stage = 'read store details from DiDi';
+      const data = await readDetail(app.appId, token);
       stage = 'verify the store identifiers in DiDi';
       if (String(data.shop_id ?? data.shopId) !== shop.shopId ||
           String(data.app_shop_id ?? data.appShopId) !== shop.appShopId) throw new Error();
-      // A recovered read is distinct from the outcome of any subsequent update.
-      if (retryToken !== undefined) recovered++;
+      markRecovered('detail', index);
+
+      // Rebuild from the latest calendar on every visit, retaining unrelated dates.
       let update;
       if ('week' in shop) {
-        if (matchesWeek(data.biz_day_time ?? data.bizDayTime,shop.week)) { unchanged++;return; }
-        update={biz_day_time:regular};
+        if (!matchesWeek(data.biz_day_time ?? data.bizDayTime, shop.week)) update = {biz_day_time:regular};
       } else {
         stage = 'read the existing special hours safely';
-        const { changed, overrides } = mergeHolidays(data.biz_holiday_time ?? data.bizHolidayTime, changes);
-        if (!changed) { unchanged++; return; }
-        // DiDi can return old holidays. Their presence alone must never trigger an update.
+        const {changed, overrides} = mergeHolidays(data.biz_holiday_time ?? data.bizHolidayTime, changes);
         const today = todayInMexico();
-        if (changes.some(change => change.date < today)) throw new Error('A requested date has expired.');
-        update={biz_holiday_time:overrides.filter(item => item.bizHoliday >= today)};
+        if (changes.some(change => change.date < today)) throw new Error();
+        if (changed) update = {biz_holiday_time:overrides.filter(item => item.bizHoliday >= today)};
       }
-      stage = 'confirm the update in DiDi';
-      // A timeout or unreadable response may follow a committed change. Never replay a POST.
-      uncertain = true;
-      const result = await fetch(DIDI_BASE + '/v1/shop/shop/update', {
-        method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(30000),
-        body: JSON.stringify({auth_token:token,app_shop_id:shop.appShopId,...update}),
-      });
-      stage += ' (HTTP ' + result.status + ')';
-      uncertain = !(result.status >= 400 && result.status < 500 && result.status !== 408);
-      const reply = parseJsonKeepingIds(await result.text());
-      if (!result.ok || reply?.errno !== 0) {
-        if (Number.isInteger(reply?.errno) || (typeof reply?.errno === 'string' && /^-?\d{1,10}$/.test(reply.errno))) {
-          stage = 'confirm the update in DiDi (HTTP ' + result.status + ', errno ' + reply.errno + ')';
-          if (Number(reply.errno) !== 0 && result.status < 500 && result.status !== 408) uncertain = false;
-        }
+      if (!update) {
+        if (verifyOnly) verifiedAfterUncertain++;
+        else unchanged++;
+        markRecovered('update', index);
+        return;
+      }
+      if (verifyOnly) {
+        stage = 'verify a previous update against the current DiDi hours';
         throw new Error();
       }
-    } catch {
-      // Never include remote URLs, secrets or raw responses in a task note.
-      const source='week' in shop?shop.week:shop.periods;
+      if (round > 0 || ctx.manualHoursRetry) {
+        stage = 'confirm that this is still the latest authorized schedule';
+        if (ctx.manualHoursRetry && !ctx.checkHoursCurrent) throw new Error();
+        await ctx.checkHoursCurrent?.(shop.shopId);
+      }
+      stage = 'confirm the update in DiDi';
+      const result = await sendHours(JSON.stringify({auth_token:token, app_shop_id:shop.appShopId, ...update}));
+      if (!result.accepted) {
+        if (result.rejection) {
+          stage += ' (' + result.rejection + ')';
+          throw new Error();
+        }
+        // Unknown outcome. This store is now permanently read-only for this execution.
+        // A rate-limited verification re-enters the same bounded queue in read-only mode.
+        return visit({index,token,verifyOnly:true}, round);
+      }
+      markRecovered('update', index);
+    } catch (error) {
+      const limit = error instanceof HoursLimit ? error : undefined;
+      if (limit) {
+        limits[limit.endpoint].add(index);
+        recovered[limit.endpoint].delete(index);
+        if (round < RETRY_ROUNDS_MS.length && limit.delayMs <= MAX_AUTOMATIC_DELAY_MS) {
+          pending.push({index, token, verifyOnly});
+          nextRetry = Math.max(nextRetry, Date.now() + Math.max(RETRY_ROUNDS_MS[round], limit.delayMs));
+          reasons.add(limit.code);
+          return;
+        }
+        stage += ' (' + limit.message + ')';
+      }
+      const source = 'week' in shop ? shop.week : shop.periods;
+      const notBefore = limit?.delayMs ? new Date(Date.now() + limit.delayMs).toISOString() : undefined;
       failedShops.push({
         shopId:shop.shopId, rows:[...new Set(source.map(p=>p.sourceRow))],
-        error:'Could not ' + stage + '.' + (uncertain ? ' Outcome unknown. Verify the hours before resending.' : ''),
-        ...(uncertain && {uncertain:true as const}),
+        error:'Could not ' + stage + '.' +
+          (verifyOnly ? ' Outcome unknown. Verify the hours before resending.' : '') +
+          (notBefore ? ' Retry after ' + notBefore + '.' : ''),
+        ...(verifyOnly && {uncertain:true}),
+        ...((limit || verifyOnly) && {retryable:true}),
+        ...(notBefore && {notBefore}),
       });
     }
   };
-  for (let i = 0; i < group.shops.length; i++) {
-    if (i && i % BATCH_SIZE === 0) await sleep(COOLDOWN_BATCH_MS);
-    await visit(i);
-  }
-  if (throttled.size) {
-    // One shared delay from the last throttled read, never a minute per store.
-    ctx.addNote('DiDi rate limit ' + [...limits].join(' / ') + ' · Retrying store details once for ' + throttled.size + ' store' + (throttled.size === 1 ? '' : 's') + '.');
-    const delay = retryAfter - Date.now();
-    if (delay > 0) await sleep(delay);
-    let retried = 0;
-    for (const [i,token] of throttled) {
-      if (retried && retried % BATCH_SIZE === 0) await sleep(COOLDOWN_BATCH_MS);
-      await visit(i,token);
-      retried++;
+
+  let queue: Pending[] = group.shops.map((shop, index) => ({index,verifyOnly:previousUncertain.has(shop.shopId)}));
+  for (let round = 0; queue.length; round++) {
+    for (let i = 0; i < queue.length; i++) {
+      if (i && i % BATCH_SIZE === 0) await sleep(COOLDOWN_BATCH_MS);
+      await visit(queue[i], round);
     }
+    queue = pending;
+    pending = [];
+    if (!queue.length) break;
+    // One wait per round across the affected stores. Jitter avoids resuming simultaneous brands in lockstep.
+    nextRetry = Math.max(nextRetry, Date.now()) + Math.floor(Math.random() * 5_000);
+    const nextRetryAt = new Date(nextRetry).toISOString();
+    ctx.addNote('DiDi rate limit ' + [...reasons].join(' / ') + ' · Retry ' + (round+1) + '/' +
+      RETRY_ROUNDS_MS.length + ' · ' + queue.length + ' pending · ' + nextRetryAt + '.');
+    await ctx.hoursProgress?.({
+      pending:queue.length, round:round+1, nextRetryAt, total,
+      shopIds:queue.map(item => group.shops[item.index].shopId),
+    });
+    const delay = nextRetry - Date.now();
+    if (delay > 0) await sleep(delay);
+    reasons.clear();
+    nextRetry = 0;
   }
-  const total = group.shops.length;
+
   const success = total - failedShops.length;
   const updated = success - unchanged;
   const partial = success > 0 && failedShops.length > 0;
   const uncertain = failedShops.filter(f=>f.uncertain).length;
-  const detailRetries = { limited: throttled.size, recovered, exhausted: throttled.size - recovered };
-  if (detailRetries.limited) {
-    ctx.addNote('Store details · Rate limited ' + detailRetries.limited + ' · Recovered ' + recovered +
-      ' · Retries exhausted ' + detailRetries.exhausted + '.');
-  }
+  const metrics = (endpoint: Endpoint, title: string) => {
+    const limited = limits[endpoint].size;
+    const count = recovered[endpoint].size;
+    const exhausted = limited - count;
+    if (limited) ctx.addNote(title + ' · Rate limited ' + limited + ' · Recovered ' + count +
+      ' · Retries exhausted ' + exhausted + '.');
+    return {limited, recovered:count, exhausted};
+  };
+  const authRetries = metrics('auth', 'Store authentication');
+  const detailRetries = metrics('detail', 'Store details');
+  const updateRetries = metrics('update', 'Store updates');
+  if (verifiedAfterUncertain) ctx.addNote('Updates confirmed by reading DiDi after an unknown outcome · ' + verifiedAfterUncertain + '.');
   ctx.addNote((partial?'Partial result · ':'') + (weekly?'Permanent hours':'Special hours')+' · Updated ' + updated +
     ' · Unchanged ' + unchanged + ' · Failed ' + failedShops.length + '.');
   if (uncertain) ctx.addNote('Unconfirmed updates included in Failed · ' + uncertain +
@@ -278,6 +387,13 @@ async function applyHours(ctx: HandlerContext, path: string, simulation: boolean
   for (const failure of failedShops.slice(0,50)) {
     ctx.addNote('Excel row(s) ' + failure.rows.join(', ') + ' · Shop ID ' + failure.shopId + ' · ' + failure.error);
   }
-  if (!success) throw new Error('No stores were confirmed. Check the task notes.');
-  return {total, success, updated, unchanged, failed:failedShops.length, failedShops, partial, uncertain, detailRetries};
+  // Return recoverable failures even when every store was throttled, so manual retries
+  // can be scoped to the failed IDs and never replay the original workbook.
+  if (!success && !ctx.manualHoursRetry && !failedShops.some(f=>f.retryable)) {
+    throw new Error('No stores were confirmed. Check the task notes.');
+  }
+  return {
+    total, success, updated, unchanged, failed:failedShops.length, failedShops, partial, uncertain,
+    authRetries, detailRetries, updateRetries, verifiedAfterUncertain,
+  };
 }

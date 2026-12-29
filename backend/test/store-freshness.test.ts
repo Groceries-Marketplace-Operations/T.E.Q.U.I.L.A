@@ -6,7 +6,8 @@ import { StoreFreshnessService, Observation } from '../src/catalog/store-freshne
 import { DidiReadBudget } from '../src/shops/didi-read-budget';
 
 test('noncritical workers share an app budget, separate endpoints and release after failure', async () => {
-  const limiter = new DidiReadBudget(5);
+  // Isolate the in-flight caps from the independently tested request pacing.
+  const limiter = new DidiReadBudget(5, 0, 0);
   let current = 0, peak = 0;
   const jobs = Array.from({length: 23}, (_, i) => limiter.read('one', 'detail', async () => {
     peak = Math.max(peak, ++current);

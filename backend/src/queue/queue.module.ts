@@ -7,6 +7,7 @@ import { Queue } from 'bullmq';
 import { TasksModule } from '../tasks/tasks.module';
 import { TaskEngineService } from '../tasks/task-engine.service';
 import { HandlerProcessor } from './handler.processor';
+import { BUSINESS_HOURS_HANDLER } from '../tasks/business-hours';
 import { PrismaModule } from '../prisma/prisma.module';
 import { PrismaService } from '../prisma/prisma.service';
 import { WebhooksModule } from '../webhooks/webhooks.module';
@@ -54,6 +55,10 @@ export class QueueModule implements OnModuleInit {
   ) {}
 
   onModuleInit() {
+    this.engine.enqueueHoursRetry=async (stepInstanceId,taskId,hoursRetryId)=>{
+      await this.queue.add('run-handler',{stepInstanceId,taskId,hoursRetryId,handlerName:BUSINESS_HOURS_HANDLER},
+        handlerJobOptions(stepInstanceId+'-hours-'+hoursRetryId,BUSINESS_HOURS_HANDLER));
+    };
     this.engine.emitAutoStep = (stepInstanceId: string, handlerId: string, taskId: string) => {
       this.prisma.handler.findUnique({ where: { id: handlerId } })
         .then((handler) => {

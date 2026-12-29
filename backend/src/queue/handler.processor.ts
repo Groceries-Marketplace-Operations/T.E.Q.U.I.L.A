@@ -1,7 +1,9 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
-import { DayOfWeek, ShopPickingModel, StepFailureReason } from '@prisma/client';
+import { DayOfWeek, Prisma, ShopPickingModel, StepFailureReason } from '@prisma/client';
+import { BUSINESS_HOURS_HANDLER } from '../tasks/business-hours';
+import { assertNoLaterHours, HoursProgress, hoursResult, mergeRecovery, pendingStores } from '../tasks/hours-recovery';
 import { lockShopDownloadScope } from '../shops/didi-shop-brand';
 import { PrismaService } from '../prisma/prisma.service';
 import { catalogMutationResourceKey, OperationalLeaseService } from '../prisma/operational-lease.service';
@@ -19,6 +21,7 @@ import { withAtomicShopMappingSync } from '../shops/shop-sync.util';
 // ── Job payload (what travels in the BullMQ queue) ───────────────────────────
 
 export interface HandlerJobData {
+  hoursRetryId?: string;
   stepInstanceId: string;
   handlerName: string;
   taskId: string;
@@ -108,6 +111,11 @@ export interface HandlerContext {
   } | null;
   /** Guard against a store moving or being removed after a bulk hours preview. */
   hoursScopeValid?: boolean;
+  manualHoursRetry?: boolean;
+  hoursRetryId?: string;
+  uncertainHours?: string[];
+  hoursProgress?: (progress:HoursProgress)=>Promise<void>;
+  checkHoursCurrent?: (shopId:string)=>Promise<void>;
   /** Stores snapshotted when the task was created. */
   targetShops: Array<{
     id: string;
@@ -183,6 +191,16 @@ export class HandlerProcessor extends WorkerHost {
 
   async process(job: Job<HandlerJobData>): Promise<void> {
     const { stepInstanceId, handlerName, taskId } = job.data;
+    const isHours=handlerName===BUSINESS_HOURS_HANDLER;
+    const hoursStep=isHours ? await this.prisma.stepInstance.findFirst({
+      where:{id:stepInstanceId,taskId,status:'in_progress',stepDefinition:{handler:{name:BUSINESS_HOURS_HANDLER}},
+        task:{deletedAt:null,status:'in_progress'}},
+      select:{result:true,note:true,task:{select:{createdAt:true,brandId:true}}},
+    }) : null;
+    const prior=hoursResult(hoursStep?.result);
+    const recovery=prior?.hoursRecovery;
+    if (isHours && (!hoursStep || recovery?.id!==job.data.hoursRetryId)) return;
+    if (job.data.hoursRetryId && !recovery) return;
     this.logger.log(`Running handler [${handlerName}] for step ${stepInstanceId}`);
 
     const fn = HANDLER_REGISTRY.get(handlerName);
@@ -202,8 +220,55 @@ export class HandlerProcessor extends WorkerHost {
       }
       const ctx = await this.buildContext(stepInstanceId, taskId, noteLines, isLastAttempt, handlerName);
       try {
-        const result = await fn(ctx);
-        const note = noteLines.length ? noteLines.join('\n') : undefined;
+        if (hoursStep) {
+          const brandId=hoursStep.task.brandId;
+          if (!brandId || ctx.brand?.id!==brandId) throw new Error('The schedule brand has changed.');
+          const scope:Prisma.StepInstanceWhereInput={id:stepInstanceId,taskId,status:'in_progress',
+            ...(recovery && {result:{path:['hoursRecovery','id'],equals:recovery.id}})};
+          if (recovery && prior) {
+            const ids=new Set(recovery.shopIds);
+            const targets=pendingStores(prior);
+            if (!ids.size || ids.size!==targets.length || targets.some(f=>!ids.has(f.shopId))) {
+              throw new Error('The retry selection changed.');
+            }
+            ctx.targetShops=ctx.targetShops.filter(s=>ids.has(s.shopId));
+            ctx.manualHoursRetry=true;
+            ctx.hoursRetryId=recovery.id;
+            ctx.uncertainHours=targets.filter(f=>f.uncertain).map(f=>f.shopId);
+          }
+          ctx.hoursProgress=async state=>{
+            const updated=await this.prisma.stepInstance.updateMany({where:scope,
+              data:{result:{...prior,hoursProgress:{...state,total:prior?.total??state.total}} as unknown as Prisma.InputJsonValue}});
+            if (updated.count!==1) throw new Error('Schedule is no longer active.');
+          };
+          ctx.checkHoursCurrent=async shopId=>{
+            const shop=ctx.targetShops.find(s=>s.shopId===shopId);
+            if (!shop || !await this.prisma.stepInstance.findFirst({
+              where:{...scope,task:{deletedAt:null,status:'in_progress',brandId,
+                brand:{deletedAt:null,application:{id:ctx.brand?.application?.id,deletedAt:null}},
+                taskShops:{some:{shopId:shop.id,shop:{shopId,brandId,appShopId:shop.appShopId,
+                  status:{in:['integrated','online']},deletedAt:null}}}}},
+              select:{id:true},
+            })) throw new Error('Store mapping or task status changed.');
+            await assertNoLaterHours(this.prisma,{id:taskId,brandId,createdAt:hoursStep.task.createdAt},[shop.id]);
+          };
+        }
+        let result = await fn(ctx);
+        let note = noteLines.length ? noteLines.join('\n') : undefined;
+        if (isHours) {
+          const attempt=hoursResult(result);
+          if (recovery && prior) {
+            if (!attempt) throw new Error('Cannot reconcile retry results.');
+            const merged=mergeRecovery(prior,attempt,recovery);
+            result=merged;
+            note='Business hours · Updated '+merged.updated+' · Unchanged '+merged.unchanged+' · Failed '+merged.failed+
+              '.\nManual retry · '+recovery.requestedAt+' · '+recovery.shopIds.length+' store(s)\n'+note+
+              '\n\nPrevious execution\n'+(hoursStep?.note??'');
+          }
+          if (hoursResult(result)?.success===0) return {
+            status:'failed' as const, failureReason:StepFailureReason.error_handler, note, result,
+          };
+        }
         return { status: 'completed' as const, result, note };
       } catch (err) {
         const msg = (err as Error).message;
@@ -211,6 +276,17 @@ export class HandlerProcessor extends WorkerHost {
         if (job.attemptsMade >= (job.opts.attempts ?? 1) - 1) {
           const note = noteLines.length ? `${msg}\n${noteLines.join('\n')}` : msg;
           terminalHandlerError = err;
+          if (recovery && prior) {
+            // An unexpected interruption may follow a remote write. Keep the
+            // original totals and require read-only reconciliation next time.
+            const {hoursRecovery,hoursProgress,...saved}=prior;
+            const failedShops=saved.failedShops.map(f=>recovery.shopIds.includes(f.shopId)
+              ? {...f,uncertain:true,retryable:true} : f);
+            return {status:'failed' as const,failureReason:StepFailureReason.error_handler,
+              note:note+'\nPrevious execution\n'+(hoursStep?.note??''),
+              result:{...saved,failedShops,uncertain:failedShops.filter(f=>f.uncertain).length,
+                manualRecovery:[...(saved.manualRecovery??[]),{...recovery,interrupted:true}]}};
+          }
           return { status: 'failed' as const, failureReason: StepFailureReason.error_handler, note };
         }
         throw err;

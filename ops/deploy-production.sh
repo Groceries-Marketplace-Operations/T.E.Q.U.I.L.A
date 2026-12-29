@@ -558,11 +558,11 @@ if [ "$current_main_sha" != "$deploy_sha" ]; then
   exit 1
 fi
 
-# The queue and hours release keeps the existing schema. Limit this one-time
+# The hours recovery release keeps the existing schema. Limit this one-time
 # no-dump authorization to its exact base commit and complete Prisma tree.
 # Any later rollout or changed migration uses the usual backup policy.
 queue_hours_rollout=false
-if [ "$(git rev-parse HEAD)" = '21073c7cc10df55fe075af826f60a3005314eafa' ] &&
+if [ "$(git rev-parse HEAD)" = 'be1b09a04ba07510cc8185c418b0166ed5203a4f' ] &&
    [ "$(git rev-parse "$deploy_sha^1")" = "$(git rev-parse HEAD)" ] &&
    [ "$(git rev-parse "$deploy_sha:prisma")" = 'e7ebe5fc87e69e879e6a5c82fab264ae4fb5037a' ]; then
   queue_hours_rollout=true
@@ -605,7 +605,7 @@ SQL
 schema_changes="$(git diff --name-only HEAD "$deploy_sha" -- prisma/schema.prisma prisma/migrations prisma/deploy)"
 if [ "$queue_hours_rollout" = true ]; then
   test -z "$schema_changes" || { echo "Unexpected schema change" >&2; exit 1; }
-  echo "Queue and hours rollout: skipping PostgreSQL dump for this release only. Existing backups retained."
+  echo "Hours recovery rollout: skipping PostgreSQL dump for this release only. Existing backups retained."
 fi
 if [ -n "$schema_changes" ] && migrations_already_applied; then
   echo "Applied migration checksums and recent backup verified; no pending schema change"

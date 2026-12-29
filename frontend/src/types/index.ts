@@ -595,6 +595,14 @@ export interface FormValue {
 export interface Task {
   id: string;
   status: TaskStatus;
+  hoursRetry?: {
+    pending: number;
+    total: number;
+    round: number;
+    nextRetryAt: string | null;
+    shopIds?: string[];
+    canRetry: boolean;
+  };
     priority: TaskPriority;
   brand?: Brand;
   taskType?: TaskType;

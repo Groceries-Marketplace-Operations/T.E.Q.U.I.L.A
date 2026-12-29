@@ -4,7 +4,7 @@ import {
 } from '../queue/handlers/didi-food.util';
 import type { ShopSyncMapping } from './shop-sync.util';
 import { verifiedShopBrand } from './didi-shop-brand';
-import { storeRead } from './didi-read-budget';
+import { recordDetailLimit, recordDetailSuccess, storeRead } from './didi-read-budget';
 
 const WORKERS = 6;
 const LIMIT_COOLDOWN = 61_000;
@@ -21,15 +21,18 @@ async function readOne(appId: string, secret: string, code: string): Promise<Rea
       { signal: AbortSignal.timeout(20_000), redirect: 'error' },
     ));
     const raw = await response.text();
-    if (response.status === 429) return { failure: 'limited' };
-    const body = parseJsonKeepingIds(raw);
+    const body = response.status === 429 ? null : parseJsonKeepingIds(raw);
     const errno = String(body?.errno);
-    if (errno === '10005') return { failure: 'limited' };
+    if (response.status === 429 || errno === '10005') {
+      recordDetailLimit(appId, response.headers.get('retry-after'));
+      return { failure: 'limited' };
+    }
     if (errno === '10101') return { failure: 'authorization' };
     if (response.status >= 500 || response.status === 408) return { failure: 'transient' };
     if (!response.ok || errno !== '0' || !body.data || typeof body.data !== 'object' || Array.isArray(body.data)) {
       return { failure: 'invalid' };
     }
+    recordDetailSuccess(appId);
     return { detail: body.data };
   } catch (error) {
     // Authentication failures include the numeric errno. Never store tokens, URLs or raw server messages.
