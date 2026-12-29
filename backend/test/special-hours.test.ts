@@ -8,7 +8,7 @@ import { mkdir, mkdtemp, readdir, rm, readFile, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { calendarDate, expandPeriods, groupHours, HoursRow, normalizeHours, readHours, resolveBrands } from '../src/tasks/special-hours';
-import { HoursReviewService } from '../src/tasks/special-hours-review.service';
+import { hoursApprovalExpiresAt, HoursReviewService } from '../src/tasks/special-hours-review.service';
 import { TaskValidationService } from '../src/tasks/task-validation.service';
 import { SpecialHoursService } from '../src/tasks/special-hours.service';
 import { groupWeekly, readWeekly, WEEKDAYS } from '../src/tasks/weekly-hours';
@@ -319,7 +319,7 @@ test('one update overwrites both old shifts only on matching dates and preserves
   assert.deepEqual(replaced.overrides[0].bizTime,[{begin:'10:00',end:'16:00'}]);
 });
 
-test('review copy is encrypted, access-controlled and expires at 24h independently of task files',async()=>{
+test('encrypted hours history lasts 15 days without extending the 24h review deadline',async()=>{
   const cwd=process.cwd(),folder=await mkdtemp(join(tmpdir(),'review-files-')),now=Date.now;
   const owner={id:'creator',roles:[],email:'creator@example.test'} as never;
   const admin={id:'admin',roles:['admin']} as never;
@@ -341,12 +341,27 @@ test('review copy is encrypted, access-controlled and expires at 24h independent
     await assert.rejects(review.download(id,'special',peer),/unavailable/);
     await assert.rejects(review.download(id,'weekly',admin),/unavailable/);
     await assert.rejects(review.download('../special','special',admin),/unavailable/);
-    Date.now=()=>t+86400000-1;
+    for(const invalid of ['../'+id, '..\\'+id, id+'.bin', id+'/../'+id]) {
+      assert.equal(await review.available(invalid),false);
+      await assert.rejects(review.download(invalid,'special',admin),/unavailable/);
+    }
+    const day=86_400_000;
+    assert.equal(hoursApprovalExpiresAt(id),t+day);
+    Date.now=()=>t+day;
+    await review.purge();
+    assert.ok(await review.available(id));
+    assert.equal((await review.list('special',owner))[0].expiresAt,t+15*day);
+    Date.now=()=>t+15*day-1;
+    await review.purge();
     assert.deepEqual((await review.download(id,'special',owner)).bytes,bytes);
     assert.deepEqual((await review.download(id,'special',admin)).bytes,bytes);
+    await assert.rejects(review.download(id,'special',peer),/unavailable/);
+    await assert.rejects(review.download(id,'weekly',admin),/unavailable/);
+    await assert.rejects(review.download(id,'special',admin,true),/unavailable/);
     await writeFile(join(dir,'untouched.txt'),'protected');
     await review.save('weekly',owner,'Weekly','second.xlsx',bytes);
-    Date.now=()=>t+86400000;
+    Date.now=()=>t+15*day;
+    assert.equal(await review.available(id),false);
     assert.equal((await review.list('special',owner)).length,0);
     await assert.rejects(review.download(id,'special',owner),/expired/);
     await review.purge();

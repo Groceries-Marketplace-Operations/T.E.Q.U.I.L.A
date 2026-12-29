@@ -149,7 +149,9 @@ test('hours approval gates the whole workbook and records one decision in Postgr
       assert.equal(copy.name, file.originalname);
       assert.ok(copy.bytes.equals(file.buffer), 'Download must preserve every original Excel byte');
     };
-    const retentionEnds = Number(reviewId.slice(0, 13)) + 24 * 60 * 60 * 1000;
+    const uploadedAt = Number(reviewId.slice(0, 13));
+    const retentionEnds = uploadedAt + 15 * 86_400_000;
+    assert.equal(result.approval.expiresAt.getTime(), Math.min(uploadedAt + 86_400_000, scheduleAt ? Date.parse(scheduleAt) : Infinity));
     return { ...result.approval, resubmit: submit, assertOriginal, retentionEnds };
   }
 
@@ -303,13 +305,15 @@ test('hours approval gates the whole workbook and records one decision in Postgr
   assert.deepEqual((await service.list(observer)).counts, { pending: 0, rejected: 2, expired: 1, approved: 2, direct: 0 });
   assert.ok(await db.accessControlAudit.count({ where: { actorId: root.id, scopeType: 'hours_approvals' } }));
 
-  // Approval closes at the scheduled time, while the file remains available for 24h from upload.
+  // Approval closes at the scheduled time. Historical dates remain visible until day 15.
   assert.ok(scheduled.expiresAt.getTime() < scheduled.retentionEnds);
   t.mock.timers.enable({ apis: ['Date'], now: scheduled.retentionEnds - 1 });
   try {
     await scheduled.assertOriginal(observer);
     const historical = await service.detail(observer, scheduled.id);
     assert.equal(historical.fileAvailable, true);
+    assert.equal(historical.groups.length, 2);
+    assert.equal(historical.canDecide, false);
     assert.equal(historical.fileExpiresAt.getTime(), scheduled.retentionEnds);
     t.mock.timers.setTime(scheduled.retentionEnds);
     for (const user of [author, observer, reviewer, root]) {
@@ -317,6 +321,7 @@ test('hours approval gates the whole workbook and records one decision in Postgr
     }
     const retained = await service.detail(observer, scheduled.id);
     assert.equal(retained.fileAvailable, false);
+    assert.equal(retained.groups.length, 0);
     assert.equal(retained.fileExpiresAt.getTime(), scheduled.retentionEnds);
     assert.equal(retained.status, 'approved');
     assert.equal(retained.reviewer?.id, backup.id);

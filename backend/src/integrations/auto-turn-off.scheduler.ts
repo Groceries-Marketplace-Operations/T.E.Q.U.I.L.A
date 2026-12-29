@@ -72,7 +72,8 @@ export class AutoTurnOffScheduler {
     }
   }
 
-  @Cron('*/5 * * * *')
+  // Keep maintenance off the minute boundary and away from the hourly burst.
+  @Cron('23 2-57/5 * * * *')
   async recoverInterruptedExecutions() {
     const recovered = await this.service.recoverStaleExecutions(15);
     if (recovered > 0) {
@@ -80,7 +81,7 @@ export class AutoTurnOffScheduler {
     }
   }
 
-  @Cron('0 */10 * * * *')
+  @Cron('41 4-54/10 * * * *')
   async cleanupOldExecutions() {
     const cutoff = new Date(Date.now() - 2 * 24 * 60 * 60_000);
     const expired = await this.prisma.autoTurnOffExecution.findMany({

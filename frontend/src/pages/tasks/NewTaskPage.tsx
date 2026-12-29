@@ -13,7 +13,7 @@ import { hoursLabel } from './hours-ui';
 import type { TaskType, FormField, Brand, Shop, FileValidationResult } from '../../types';
 import { downloadTaskTemplate } from '../../utils/downloadTaskTemplate';
 import './new-task.css';
-import SpecialHours, { HoursGuides } from './SpecialHours';
+import SpecialHours, { HoursGuides, HoursReviewFiles } from './SpecialHours';
 
 type ApiError = { response?: { data?: { message?: string | string[] } } };
 function errMsg(ex: unknown) {
@@ -1096,8 +1096,10 @@ export default function NewTaskPage() {
               <div className="new-task-form-column">
               <div style={{ marginBottom: 28 }}>
                 <h1 style={{ fontSize: '1.35rem', fontWeight: 700, marginBottom: 4 }}>{selectedTT.name}</h1>
-                {(hoursHandler==='schedule_update_permanent' || hoursHandler==='schedule_update_dates') &&
-                  <HoursGuides key={selectedTT.id} taskTypeId={selectedTT.id}/>}
+                {(hoursHandler==='schedule_update_permanent' || hoursHandler==='schedule_update_dates') && <>
+                  <HoursGuides key={selectedTT.id} taskTypeId={selectedTT.id}/>
+                  <HoursReviewFiles key={'files-'+selectedTT.id} taskTypeId={selectedTT.id} revision={latestFileValidation}/>
+                </>}
                 {selectedTT.description && (
                   <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>{selectedTT.description}</p>
                 )}

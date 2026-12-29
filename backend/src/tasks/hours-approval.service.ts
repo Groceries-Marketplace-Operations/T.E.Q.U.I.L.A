@@ -10,7 +10,7 @@ import { JwtUser } from '../auth/types/jwt-user.interface';
 import { PrismaService } from '../prisma/prisma.service';
 import { BUSINESS_HOURS_HANDLER } from './business-hours';
 import { HoursSchedule } from './business-hours-schedule';
-import { hoursFileExpiresAt, HoursReviewService } from './special-hours-review.service';
+import { hoursApprovalExpiresAt, hoursFileExpiresAt, HoursReviewService } from './special-hours-review.service';
 import { SpecialHoursService } from './special-hours.service';
 
 export interface ApprovalPeopleInput { version: string; reviewerIds: string[]; observerIds: string[] }
@@ -132,11 +132,13 @@ export class HoursApprovalService {
     if (typeof reviewId!=='string' || !/^\d{13}-[a-f0-9-]{36}$/.test(reviewId)) {
       throw new BadRequestException('Vuelve a validar el Excel antes de solicitar la aprobación.');
     }
+    const deadline=hoursApprovalExpiresAt(reviewId);
+    if (deadline<=Date.now()) throw unavailable();
     const {plan}=await this.hours.validateSubmission(taskTypeId,actor.user,file,confirmation,options);
     const copy=await this.reviews.download(reviewId,taskTypeId,actor.user,true);
     if (!copy.bytes.equals(file.buffer)) throw changed();
     const groups=this.hours.previewGroups(plan);
-    const expiresAt=new Date(Math.min(hoursFileExpiresAt(reviewId),plan.scheduleAt?Date.parse(plan.scheduleAt):Infinity));
+    const expiresAt=new Date(Math.min(deadline,plan.scheduleAt?Date.parse(plan.scheduleAt):Infinity));
     const direct=approvalMode==='direct';
     if (!direct && approvalMode!=='review') throw new BadRequestException('Invalid approval mode');
     const requestId=reviewId.slice(14);
@@ -225,14 +227,11 @@ export class HoursApprovalService {
       total:status==='all'?pending+approved+rejected+expired+direct:counts[status as keyof typeof counts]};
   }
 
-  private async loadPlan(row:HoursApprovalRequest) {
+  private async loadPlan(row:HoursApprovalRequest,asOf?:Date) {
     const {user}=await this.actor(this.prisma,row.requesterId);
     const copy=await this.reviews.download(row.reviewId,row.taskTypeId,user,true);
     const file={originalname:copy.name,buffer:copy.bytes} as Express.Multer.File;
     const options=row.scheduleAt?{scheduleAt:row.scheduleAt.toISOString(),timeZone:row.timeZone!}:{};
-    // A historical view must still show a scheduled change after its execution time.
-    // Pending requests always revalidate against the real clock.
-    const asOf=row.status==='pending'?undefined:row.createdAt;
     const plan=await this.hours.prepare(row.taskTypeId,user,file,options,asOf);
     if (plan.fingerprint!==row.fingerprint || plan.simulation!==row.simulation || plan.issues.length ||
         (!plan.live && !plan.simulation) || !plan.plans.length) throw changed();
@@ -264,10 +263,12 @@ export class HoursApprovalService {
     const now=new Date();
     const base={...await this.row(row,actor,now),tasks};
     if (base.fileExpiresAt<=now) {
-      return {...base,groups:[],skippedShops:[],warning:'La copia del Excel venció a las 24 horas. Se conserva el registro de la solicitud.'};
+      return {...base,groups:[],skippedShops:[],warning:'The Excel copy expired after 15 days. The request history is still available.'};
     }
     try {
-      const {plan}=await this.loadPlan(row);
+      // Expired requests still have status 'pending' in storage. Only historical views
+      // can use the original date. Pending reviews and approvals use the real clock.
+      const {plan}=await this.loadPlan(row,base.status==='pending'?undefined:row.createdAt);
       const groups = base.status === 'pending' ? await this.hours.previewWithCoverage(plan) : this.hours.previewGroups(plan);
       return {...base,groups,skippedShops:plan.skippedShops,warning:null};
     } catch {

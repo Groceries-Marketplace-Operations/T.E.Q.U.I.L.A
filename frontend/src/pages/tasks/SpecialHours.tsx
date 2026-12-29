@@ -121,7 +121,7 @@ function BrandExamples({base}:{base:string}) {
   </details>;
 }
 
-function HoursNotice({taskTypeId,revision}:{taskTypeId:string;revision?:unknown}) {
+export function HoursReviewFiles({taskTypeId,revision}:{taskTypeId:string;revision?:unknown}) {
   const {t,locale}=useHoursUi();
   const localTime = (ms:number)=>new Date(ms).toLocaleString(locale,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
   const [open,setOpen]=useState(false);
@@ -148,14 +148,14 @@ function HoursNotice({taskTypeId,revision}:{taskTypeId:string;revision?:unknown}
   };
   return <div className="hours-safety">
     <details className="hours-reviews" onToggle={e=>{setOpen(e.currentTarget.open);setError("");if(!e.currentTarget.open)setLoaded(undefined);}}>
-      <summary>{t('Recent files · 24 hours')}</summary>
+      <summary>{t('Hours file history · 15 days')}</summary>
       {open && <>
         <div className="hours-link">
-          <span>{t('Valid uploads are available for 24 hours, including previews. A saved file does not confirm that hours were updated.')}</span>
+          <span>{t('Valid uploads are available for 15 days, including previews. Check the task for the update result.')}</span>
           <button type="button" className="btn btn-ghost" disabled={loading} onClick={()=>{setError("");setRefresh(n=>n+1);}}>{t('Refresh')}</button>
         </div>
         {error && <p role="alert">{t(error)}</p>}
-        {loading ? <p>{t('Loading files…')}</p> : loaded.failed?<p role="alert">{t('Could not load the recent files. Try refreshing.')}</p> : !files.length && !error ? <p>{t('No files in the last 24 hours.')}</p> : files.length>0 &&
+        {loading ? <p>{t('Loading files…')}</p> : loaded.failed?<p role="alert">{t('Could not load the recent files. Try refreshing.')}</p> : !files.length && !error ? <p>{t('No files in the last 15 days.')}</p> : files.length>0 &&
           <div className="hours-table">
             <table aria-label={t('Recent hours files')}><thead><tr><th>{t('File')}</th><th>{t('Uploaded by')}</th><th>{t('Uploaded')}</th><th>{t('Expires')}</th><th>{t('Original')}</th></tr></thead>
               <tbody>{files.map(f=><tr key={f.id}>
@@ -464,7 +464,7 @@ export default function SpecialHours({taskTypeId}:{taskTypeId:string}) {
       </>}
       {error && <div className="error-banner" role="alert">{t(error)}</div>}
     </section>}
-    <HoursNotice key={taskTypeId} taskTypeId={taskTypeId} revision={original}/>
+    <HoursReviewFiles key={taskTypeId} taskTypeId={taskTypeId} revision={original}/>
     <details className="hours-reference">
       <summary>{t('Examples and common errors')}</summary>
       <HoursExamples/>

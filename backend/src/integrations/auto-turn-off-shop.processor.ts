@@ -10,6 +10,7 @@ import { WebhookSenderService } from '../webhooks/webhook-sender.service';
 import { decrypt } from '../common/crypto.util';
 import { fetchShopIdMap, getAuthToken } from '../queue/handlers/didi-food.util';
 import { rejectionMinutes, DEFAULT_REJECTION_MINUTES } from './auto-turn-off-rejection-policy';
+import { enqueueStockShops } from './auto-turn-off-dispatch';
 import { waitForShopStockSlot } from './auto-turn-off-stock-limiter';
 import {
   AutoTurnOffCancelledError,
@@ -24,7 +25,7 @@ import {
 
 type ShopPhase = 'local';
 type WorkerJobData =
-  | { shopExecutionId: string; phase: ShopPhase }
+  | { shopExecutionId: string; phase: ShopPhase; queuedBrandId?: string; queuedVersion?: number }
   | { executionId: string; phase: 'advance' };
 
 // Avoid reloading the entire shop list and resolution map for every single shop.
@@ -38,6 +39,8 @@ const shopTargetSelect = {
       trigger: true,
       rule: {
         select: {
+          id: true,
+          configVersion: true,
           brandId: true,
           stockEndpoint: true,
           stockValue: true,
@@ -99,7 +102,16 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
     const { execution } = target;
     const { rule } = execution;
     const application = rule.brand.application;
-    if (!application || !target.appShopId) {
+    // A queued shop must never use the credentials of a replacement brand.
+    // Recheck membership only on a concurrent edit, not for every shop.
+    // Jobs already queued at rollout have no version or brand snapshot.
+    const changedBrand = job.data.queuedBrandId !== undefined && job.data.queuedBrandId !== rule.brandId;
+    const edited = job.data.queuedVersion !== undefined && job.data.queuedVersion !== rule.configVersion;
+    const stale = changedBrand || (edited && !await this.prisma.autoTurnOffRule.findFirst({
+      where: { id: rule.id, brandId: rule.brandId, configVersion: rule.configVersion, shopIds: { has: target.shopId } },
+      select: { id: true },
+    }));
+    if (stale || !application || !target.appShopId) {
       await this.finishShop(target.id, {
         shopId: target.shopId,
         appShopId: target.appShopId ?? '-',
@@ -107,8 +119,9 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
         success: false,
         itemsSucceeded: 0,
         itemsFailed: rule.upcs.length,
-        error: !application ? 'Brand has no application linked' : 'Missing app_shop_id',
-      }, 3);
+        error: stale ? 'Rule target changed while queued. No stock request was sent.'
+          : !application ? 'Brand has no application linked' : 'Missing app_shop_id',
+      }, 3, execution.id);
       await this.continuePipeline(execution.id);
       return;
     }
@@ -119,6 +132,7 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
         const encryptionKey = this.config.get<string>('APP_SECRET_ENCRYPTION_KEY') ?? '';
         const appSecret = encryptionKey ? decrypt(application.appSecret, encryptionKey) : application.appSecret;
         const authToken = await getAuthToken(application.appId, appSecret, target.appShopId!);
+        let shopFinished = false;
         await this.operationalLeases.runExclusive({
           resourceKey: catalogMutationResourceKey(application.id, target.appShopId!),
           ownerKind: 'auto-turn-off',
@@ -128,11 +142,14 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
           wait: true,
           waitTimeoutMs: 15 * 60_000,
           retryDelayMs: 1_000,
-          ensureActive: () => this.ensureActive(target.id, execution.id),
+          // runExclusive checks again on exit. Once finishShop has committed,
+          // the shop is terminal by design. The lease itself is still fenced.
+          ensureActive: () => shopFinished ? undefined : this.ensureActive(target.id, execution.id),
         }, async catalogLease => {
           await this.processLocalPhase(target, authToken, async () => {
             await catalogLease.ensureActive();
           });
+          shopFinished = true;
         });
       } catch (error) {
         if (error instanceof AutoTurnOffCancelledError) {
@@ -152,7 +169,7 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
           itemsFailed: rule.upcs.length,
           failedItems: rule.upcs.map(upc => ({ upc, reason: (error as Error).message })),
           error: (error as Error).message,
-        }, 3);
+        }, 3, execution.id);
       }
     });
     await this.continuePipeline(execution.id);
@@ -203,8 +220,9 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
     });
     const protectedItems: ShopStockCandidate[] = [];
 
-    await this.advanceStep(target.id, execution.id, `matching_local_upcs:${target.shopId}`);
-    await this.advanceStep(target.id, execution.id, `updating_local_stock:${target.shopId}`);
+    // Matching is already complete. Record both consecutive progress units
+    // together so every worker writes the shared execution row only once here.
+    await this.advanceStep(target.id, execution.id, `updating_local_stock:${target.shopId}`, 2);
 
     let localResult: Omit<ShopResult, 'shopId' | 'appShopId' | 'endpoint'> = {
       success: cached.candidates.length === 0,
@@ -213,17 +231,15 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
     };
     let apiCompleted = false;
     if (cached.candidates.length > 0) {
-      await this.ensureActive(target.id, execution.id);
       try {
         const application = rule.brand.application!;
+        // The lease guard rechecks the shop and execution before each Redis
+        // attempt, including after a wait, then verifies the fencing token.
         await waitForShopStockSlot(
           await this.shopQueue.client,
           application.appId,
           target.appShopId!,
-          async () => {
-            await this.ensureActive(target.id, execution.id);
-            await ensureCatalogActive();
-          },
+          ensureCatalogActive,
         );
         // Recheck under the store lease after any rate-limit wait. Even an older
         // queued positive-stock job must not undo a more recent shutdown.
@@ -251,6 +267,7 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
           apiCompleted = true;
         }
       } catch (error) {
+        if (error instanceof AutoTurnOffCancelledError) throw error;
         const reason = (error as Error).message;
         localResult = {
           success: false,
@@ -325,7 +342,7 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
       failedItems: failedItems.length > 0 ? failedItems : undefined,
       error: errors.length > 0 ? errors.join('; ') : undefined,
       menuSource: 'catalog',
-    }, 1);
+    }, 1, execution.id);
   }
 
   private async persistShopItemKnowledge(
@@ -351,35 +368,34 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
       if (candidate) observations.set(item.appItemId, { candidate, available: false, lastError: item.reason });
     }
 
-    const values = [...observations.values()];
+    const values = [...observations.values()].map(({ candidate, available, lastError }) => ({
+      appItemId: candidate.appItemId,
+      upc: candidate.upc,
+      name: candidate.name ?? candidate.upc,
+      available,
+      lastError,
+    }));
     for (let offset = 0; offset < values.length; offset += 100) {
       const now = new Date();
       const chunk = values.slice(offset, offset + 100);
-      await this.prisma.$transaction(chunk.map(({ candidate, available, lastError }) =>
-        this.prisma.brandShopItem.upsert({
-          where: {
-            brandId_shopId_appItemId: { brandId, shopId, appItemId: candidate.appItemId },
-          },
-          create: {
-            brandId,
-            shopId,
-            name: candidate.name ?? candidate.upc,
-            upc: candidate.upc,
-            appItemId: candidate.appItemId,
-            available,
-            source: 'stock_probe',
-            lastError,
-            lastSeenAt: now,
-          },
-          update: {
-            name: candidate.name ?? candidate.upc,
-            upc: candidate.upc,
-            available,
-            lastError,
-            lastSeenAt: now,
-          },
-        }),
-      ));
+      // Match catalog sync's lock order. Keep the source on existing rows:
+      // probing stock does not turn a menu observation into a new product.
+      await this.prisma.$executeRaw(Prisma.sql`
+        INSERT INTO "brand_shop_item" (
+          id, brand_id, shop_id, name, upc, app_item_id,
+          available, source, last_error, last_seen_at, updated_at
+        )
+        SELECT gen_random_uuid(), ${brandId}::uuid, ${shopId}::text,
+               item.name, item.upc, item."appItemId", item.available,
+               'stock_probe', item."lastError", ${now}::timestamptz, now()
+        FROM jsonb_to_recordset(${JSON.stringify(chunk)}::jsonb)
+          AS item("appItemId" text, name text, upc text, available boolean, "lastError" text)
+        ORDER BY item."appItemId" COLLATE "C"
+        ON CONFLICT (brand_id, shop_id, app_item_id) DO UPDATE SET
+          name = EXCLUDED.name, upc = EXCLUDED.upc,
+          available = EXCLUDED.available, last_error = EXCLUDED.last_error,
+          last_seen_at = EXCLUDED.last_seen_at, updated_at = EXCLUDED.updated_at
+      `);
     }
   }
 
@@ -408,25 +424,27 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
       itemsSucceeded: shop.itemsSucceeded,
       itemsFailed: Math.max(shop.itemsFailed, shop.execution.rule.upcs.length - shop.itemsSucceeded),
       error: error.message,
-    }, 3);
+    }, 3, shop.executionId);
     await this.continuePipeline(shop.executionId);
   }
 
   private async ensureActive(shopExecutionId: string, executionId: string) {
-    const [shop, execution] = await Promise.all([
-      this.prisma.autoTurnOffShopExecution.findUnique({ where: { id: shopExecutionId }, select: { status: true } }),
-      this.prisma.autoTurnOffExecution.findUnique({ where: { id: executionId }, select: { status: true } }),
-    ]);
-    if (shop?.status !== 'running' || execution?.status !== 'running') throw new AutoTurnOffCancelledError();
+    // One snapshot, scoped to the two primary keys. Never cache this check:
+    // the execution may have been stopped during a lease or rate-limit wait.
+    const active = await this.prisma.autoTurnOffShopExecution.findFirst({
+      where: { id: shopExecutionId, status: 'running', execution: { id: executionId, status: 'running' } },
+      select: { id: true },
+    });
+    if (!active) throw new AutoTurnOffCancelledError();
   }
 
-  private async advanceStep(shopExecutionId: string, executionId: string, currentStep: string) {
+  private async advanceStep(shopExecutionId: string, executionId: string, currentStep: string, amount: number) {
     const shop = await this.prisma.autoTurnOffShopExecution.updateMany({
       where: { id: shopExecutionId, status: 'running' },
       data: { currentStep },
     });
     if (shop.count === 0) throw new AutoTurnOffCancelledError();
-    await this.advanceExecution(executionId, currentStep, 1);
+    await this.advanceExecution(executionId, currentStep, amount);
   }
 
   private async advanceExecution(executionId: string, currentStep: string, amount: number) {
@@ -442,17 +460,12 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
     `);
   }
 
-  private async finishShop(shopExecutionId: string, result: ShopResult, remainingProgress: number) {
-    const current = await this.prisma.autoTurnOffShopExecution.findUnique({
-      where: { id: shopExecutionId },
-      select: { executionId: true },
-    });
-    if (!current) return;
+  private async finishShop(shopExecutionId: string, result: ShopResult, remainingProgress: number, executionId: string) {
     const status = result.success
       ? 'done'
       : (result.itemsSucceeded > 0 ? 'partial_success' : 'failed');
     const updated = await this.prisma.autoTurnOffShopExecution.updateMany({
-      where: { id: shopExecutionId, status: { in: ['pending', 'running'] } },
+      where: { id: shopExecutionId, executionId, status: { in: ['pending', 'running'] } },
       data: {
         status,
         currentStep: status === 'done' ? 'completed' : status,
@@ -464,7 +477,7 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
     });
     if (updated.count === 0) return;
     await this.advanceExecution(
-      current.executionId,
+      executionId,
       status === 'done' ? 'processing_local_data' : status === 'partial_success' ? 'shop_partial_success' : 'shop_failed',
       remainingProgress,
     );
@@ -525,7 +538,7 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
         ],
         error: message,
         menuSource: 'catalog',
-      }, 1);
+      }, 1, executionId);
       await this.continuePipeline(executionId);
       return;
     }
@@ -608,20 +621,7 @@ export class AutoTurnOffShopProcessor extends WorkerHost {
       .filter((shop): shop is { shopId: string; appShopId: string } => Boolean(shop.appShopId));
     await this.persistResolvedShops(execution.rule.brandId, execution.rule.brand.applicationId, resolved);
     const resolvedJobs = deferred.filter(shop => mappings.has(shop.shopId));
-    for (let offset = 0; offset < resolvedJobs.length; offset += 100) {
-      const chunk = resolvedJobs.slice(offset, offset + 100);
-      await this.shopQueue.addBulk(chunk.map(shop => ({
-        name: 'turn-off-shop-items',
-        data: { shopExecutionId: shop.id, phase: 'local' as const },
-        opts: {
-          jobId: `${shop.id}-local`,
-          lifo: urgentStockRun(execution.trigger, execution.rule.stockValue),
-          attempts: 1,
-          removeOnComplete: 1000,
-          removeOnFail: 1000,
-        },
-      })));
-    }
+    await enqueueStockShops(this.shopQueue, resolvedJobs, execution.rule, execution.trigger, execution.startedAt);
     if (resolved.length > 0) {
       const previous = execution.rule.resolvedShopIds
         && typeof execution.rule.resolvedShopIds === 'object'

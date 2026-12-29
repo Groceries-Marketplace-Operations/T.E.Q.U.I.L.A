@@ -6,7 +6,8 @@ import { Queue } from 'bullmq';
 import { Prisma } from '@prisma/client';
 import { JobPrismaService } from '../prisma/prisma.service';
 import { decrypt } from '../common/crypto.util';
-import { AutoTurnOffCancelledError, urgentStockRun } from './auto-turn-off-api.util';
+import { AutoTurnOffCancelledError } from './auto-turn-off-api.util';
+import { enqueueStockShops } from './auto-turn-off-dispatch';
 import { timezoneForCountry } from './auto-fetch-time.util';
 import { nextAutoTurnOffOccurrence } from './auto-turn-off-time.util';
 
@@ -158,19 +159,7 @@ export class AutoTurnOffCoordinator {
 
     try {
       await this.ensureRunning(executionId);
-      for (let offset = 0; offset < runnable.length; offset += 100) {
-        await this.shopQueue.addBulk(runnable.slice(offset, offset + 100).map(item => ({
-          name: 'turn-off-shop-items',
-          data: { shopExecutionId: item.id, phase: 'local' as const },
-          opts: {
-            jobId: `${item.id}-local`,
-            lifo: urgentStockRun(execution.trigger, rule.stockValue),
-            attempts: 1,
-            removeOnComplete: 1000,
-            removeOnFail: 1000,
-          },
-        })));
-      }
+      const windowMs = await enqueueStockShops(this.shopQueue, runnable, rule, execution.trigger, execution.startedAt);
       if (runnable.length === 0) {
         await this.shopQueue.add('turn-off-shop-items', { executionId, phase: 'advance' }, {
           jobId: `advance-${executionId}`,
@@ -181,7 +170,7 @@ export class AutoTurnOffCoordinator {
       }
       this.logger.log(
         `Queued parallel shop workers for rule "${rule.name}" `
-        + `(${runnable.length} local, ${shopJobs.length - runnable.length} deferred shop(s))`,
+        + `(${runnable.length} local, ${shopJobs.length - runnable.length} deferred shop(s), release window ${Math.ceil(windowMs / 1000)}s)`,
       );
     } catch (error) {
       const current = await this.prisma.autoTurnOffExecution.findUnique({
