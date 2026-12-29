@@ -1,12 +1,15 @@
 import { Logger } from '@nestjs/common';
 import { randomUUID } from 'crypto';
-import { mkdir } from 'fs/promises';
+import { mkdir, unlink } from 'fs/promises';
+import { createWriteStream } from 'node:fs';
+import { finished } from 'node:stream/promises';
 import { join } from 'path';
 import * as Exceljs from 'exceljs';
 import { unambiguousShopMappings, verifiedShopBrand } from '../../shops/didi-shop-brand';
 import { registerHandler, HandlerContext } from '../handler.processor';
 import { readStoreDetails } from '../../shops/read-store-details';
 import { fetchShopIdMap } from './didi-food.util';
+import { type CalendarStore, writeSpecialHours } from './export-special-hours';
 
 const logger = new Logger('export_shop_list');
 
@@ -41,11 +44,13 @@ function formatSchedule(bizDayTime: unknown): ScheduleByDay {
   const s: ScheduleByDay = { monday: '', tuesday: '', wednesday: '', thursday: '', friday: '', saturday: '', sunday: '' };
   if (!Array.isArray(bizDayTime)) return s;
   for (const period of bizDayTime) {
-    if (!Array.isArray(period?.biz_time) || !Array.isArray(period.biz_day)) continue;
-    const hours = period.biz_time
+    const times = period?.biz_time ?? period?.bizTime;
+    const days = period?.biz_day ?? period?.bizDay;
+    if (!Array.isArray(times) || !Array.isArray(days)) continue;
+    const hours = times
       .filter((t: unknown) => t && typeof t === 'object' && 'begin' in t && 'end' in t)
       .map((t: { begin: string; end: string }) => `${t.begin}-${t.end}`).join(', ');
-    for (const dayNum of period.biz_day) {
+    for (const dayNum of days) {
       const key = DAY_MAP[dayNum];
       if (key) s[key] = s[key] ? `${s[key]}; ${hours}` : hours;
     }
@@ -75,6 +80,7 @@ export async function exportShopList(ctx: HandlerContext): Promise<unknown> {
   // ── 2. Verify ownership in shared applications using store details ─────────
   const scan = await readStoreDetails(appId, appSecret, shops);
   const rows: (string | number)[][] = [];
+  const calendars: CalendarStore[] = [];
   const detailedShops: Parameters<HandlerContext['syncBrandShops']>[0] = [];
   let invalidBrand = 0;
   let otherBrands = 0;
@@ -88,20 +94,22 @@ export async function exportShopList(ctx: HandlerContext): Promise<unknown> {
       otherBrands++;
       continue;
     }
-    const sched = formatSchedule(detail.biz_day_time);
+    const sched = formatSchedule(detail.biz_day_time ?? detail.bizDayTime);
+    const weekly = [sched.monday, sched.tuesday, sched.wednesday, sched.thursday,
+      sched.friday, sched.saturday, sched.sunday];
     const name = text(detail.name);
     const city = text(detail.city_name) ?? text(detail.city);
     const address = text(detail.addr);
     const latitude = coordinate(detail.lat, 90);
     const longitude = coordinate(detail.lng, 180);
     detailedShops.push({ ...shop, brandId, name, city, address, latitude, longitude });
+    calendars.push({ ...shop, name, city, weekly, calendar: detail.biz_holiday_time ?? detail.bizHolidayTime });
     rows.push([
       shop.shopId, shop.appShopId,
       name ?? '', address ?? '', text(detail.poi_name) ?? '',
       city ?? '', latitude ?? '', longitude ?? '',
       kaType, category,
-      sched.monday, sched.tuesday, sched.wednesday, sched.thursday,
-      sched.friday, sched.saturday, sched.sunday,
+      ...weekly,
     ]);
   }
 
@@ -131,42 +139,53 @@ export async function exportShopList(ctx: HandlerContext): Promise<unknown> {
   if (syncFailed) ctx.addNote('⚠ No se pudo actualizar todo el inventario local. El reporte sigue disponible.');
   const partial = unverified > 0 || syncFailed;
 
-  // ── 3. Build .xlsx ────────────────────────────────────────────────────────
-  const wb = new Exceljs.Workbook();
-  const ws = wb.addWorksheet('Tiendas');
-
-  const headerRow = ws.addRow(HEADERS);
-  headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-  headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFF6B00' } };
-  headerRow.alignment = { vertical: 'middle' };
-
-  // Force text format on Shop ID (col 1) and App Shop ID (col 2) to prevent numeric conversion
-  ws.getColumn(1).numFmt = '@';
-  ws.getColumn(2).numFmt = '@';
-
-  for (const row of rows) ws.addRow(row);
-
-  ws.views = [{ state: 'frozen', ySplit: 1 }];
-  ws.columns.forEach(col => {
-    let maxLen = 10;
-    col.eachCell?.({ includeEmpty: false }, cell => {
-      const len = String(cell.value ?? '').length;
-      if (len > maxLen) maxLen = len;
-    });
-    col.width = Math.min(maxLen + 2, 50);
-  });
-
-  // ── 4. Save to disk ───────────────────────────────────────────────────────
+  // Stream both sheets: the calendar can have hundreds of rows per shop.
   const exportsDir = join(process.cwd(), 'uploads', 'exports');
   await mkdir(exportsDir, { recursive: true });
   const filename = `shops-${randomUUID()}.xlsx`;
-  await wb.xlsx.writeFile(join(exportsDir, filename));
+  const filepath = join(exportsDir, filename);
+  const output = createWriteStream(filepath);
+  const saved = finished(output);
+  async function writeReport(brandName: string) {
+    const wb = new Exceljs.stream.xlsx.WorkbookWriter({ stream: output, useStyles: true, useSharedStrings: false });
+    const ws = wb.addWorksheet('Tiendas', { views: [{ state: 'frozen', ySplit: 1 }] });
+    ws.columns = HEADERS.map((header, i) => ({
+      width: Math.min(50, 2 + rows.reduce((w, row) => Math.max(w, String(row[i]).length), Math.max(10, header.length))),
+      ...(i < 2 ? { style: { numFmt: '@' } } : {}),
+    }));
+    const headerRow = ws.addRow(HEADERS);
+    headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFF6B00' } };
+    headerRow.alignment = { vertical: 'middle' };
+    headerRow.commit();
+    for (const row of rows) ws.addRow(row).commit();
+    ws.commit();
+    const summary = await writeSpecialHours(wb, brandName, calendars);
+    await wb.commit();
+    return summary;
+  }
+
+  const [specialHours] = await Promise.all([writeReport(brand.brandName), saved]).catch(async error => {
+    output.destroy();
+    await saved.catch(() => undefined);
+    await unlink(filepath).catch(() => undefined);
+    throw error;
+  });
 
   logger.log(`Saved: ${filename} (${rows.length} rows)`);
-  ctx.addNote(`${partial ? '⚠ Resultado parcial' : '✅ Exportación completa'} · ${rows.length} tiendas exportadas`);
+  ctx.addNote(`Días especiales · ${specialHours.dates} registros válidos de tienda y fecha, ${specialHours.closedDates} cierres de día completo. `
+    + `Tiendas con fechas: ${specialHours.withDates}. Sin fechas: ${specialHours.empty}.`);
+  const calendarWarning = specialHours.unavailable > 0 || specialHours.needsReview > 0;
+  if (calendarWarning) {
+    ctx.addNote(`⚠ Tiendas sin calendario en la respuesta de DiDi: ${specialHours.unavailable}. `
+      + `Tiendas con datos por revisar: ${specialHours.needsReview}. Consulta la hoja «Días especiales».`);
+  }
+  const status = partial ? '⚠ Resultado parcial' : calendarWarning ? '⚠ Revisar calendarios' : '✅ Exportación completa';
+  ctx.addNote(`${status} · ${rows.length} tiendas exportadas`);
 
   return {
     fileKey: filename,
+    specialHours,
     totalShops: rows.length,
     otherBrands,
     unverified,

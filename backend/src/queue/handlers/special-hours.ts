@@ -88,7 +88,7 @@ function holiday(change: HoursChange): Holiday {
   };
 }
 
-function existingHoliday(value: unknown): Holiday {
+export function existingHoliday(value: unknown): Holiday {
   if (!value || typeof value !== 'object') throw new Error('Invalid special date');
   const item = value as Record<string,unknown>;
   const date = calendarDate(String(item.bizHoliday ?? item.biz_holiday));
