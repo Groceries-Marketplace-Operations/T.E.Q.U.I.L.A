@@ -18,6 +18,6 @@ import { StoreOnboardingModule } from '../store-onboarding/store-onboarding.modu
   imports: [WebhooksModule, SectionsModule, StoreOnboardingModule],
   controllers: [TasksController, SpecialHoursController, HoursApprovalController],
   providers: [HoursApprovalService, HoursRecoveryService, TasksService, TaskEngineService, TaskValidationService, SpecialHoursService, HoursReviewService, HoursCatalogService],
-  exports: [TaskEngineService],
+  exports: [TaskEngineService, HoursReviewService],
 })
 export class TasksModule {}

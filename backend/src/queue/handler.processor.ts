@@ -8,6 +8,8 @@ import { lockShopDownloadScope } from '../shops/didi-shop-brand';
 import { PrismaService } from '../prisma/prisma.service';
 import { catalogMutationResourceKey, OperationalLeaseService } from '../prisma/operational-lease.service';
 import { TaskEngineService } from '../tasks/task-engine.service';
+import { HoursReviewService } from '../tasks/special-hours-review.service';
+import { isHoursUpload, restoreScheduledHours } from '../tasks/scheduled-uploads';
 import { WebhookSenderService, WebhookPayload } from '../webhooks/webhook-sender.service';
 import { ConfigService } from '@nestjs/config';
 import { decrypt } from '../common/crypto.util';
@@ -185,6 +187,7 @@ export class HandlerProcessor extends WorkerHost {
     private webhooks: WebhookSenderService,
     private targetedPromotionReader: TargetedPromotionReaderService,
     private operationalLeases: OperationalLeaseService,
+    private readonly hoursReview?: HoursReviewService,
   ) {
     super();
   }
@@ -201,6 +204,13 @@ export class HandlerProcessor extends WorkerHost {
     const recovery=prior?.hoursRecovery;
     if (isHours && (!hoursStep || recovery?.id!==job.data.hoursRetryId)) return;
     if (job.data.hoursRetryId && !recovery) return;
+    const legacyHours = isHoursUpload(handlerName);
+    const source = legacyHours ? await this.prisma.stepInstance.findFirst({
+      where: {id:stepInstanceId, taskId, status:'in_progress', stepDefinition:{handler:{name:handlerName}},
+        task:{deletedAt:null, status:'in_progress', OR:[{scheduledStart:null},{scheduledStart:{lte:new Date()}}]}},
+      select: { task: {select: {taskTypeId:true, createdById:true, scheduledStart:true}} },
+    }) : null;
+    if (legacyHours && !source) return;
     this.logger.log(`Running handler [${handlerName}] for step ${stepInstanceId}`);
 
     const fn = HANDLER_REGISTRY.get(handlerName);
@@ -220,6 +230,12 @@ export class HandlerProcessor extends WorkerHost {
       }
       const ctx = await this.buildContext(stepInstanceId, taskId, noteLines, isLastAttempt, handlerName);
       try {
+        if (source?.task.scheduledStart) {
+          if (!this.hoursReview) throw new Error('The hours archive is unavailable.');
+          const restored = await restoreScheduledHours(ctx.field('Excel File') ?? '', source.task,
+            job.attemptsMade === 0 && job.attemptsStarted === 1, this.hoursReview);
+          if (restored) ctx.addNote('Recovered the exact scheduled workbook from the verified hours archive.');
+        }
         if (hoursStep) {
           const brandId=hoursStep.task.brandId;
           if (!brandId || ctx.brand?.id!==brandId) throw new Error('The schedule brand has changed.');

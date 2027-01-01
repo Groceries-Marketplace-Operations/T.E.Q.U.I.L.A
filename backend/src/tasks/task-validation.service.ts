@@ -2,7 +2,8 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { FormFieldTipo } from '@prisma/client';
 import { HoursReviewService } from './special-hours-review.service';
 import * as ExcelJS from 'exceljs';
-import { readFile, unlink } from 'fs/promises';
+import { readFile, rename, unlink } from 'fs/promises';
+import { isHoursUpload } from './scheduled-uploads';
 import { basename, extname, join } from 'path';
 import { inflateSync } from 'zlib';
 import { JwtUser } from '../auth/types/jwt-user.interface';
@@ -566,7 +567,7 @@ export class TaskValidationService {
       return response;
     }
 
-    if (handlerName === 'schedule_update_dates' || handlerName === 'schedule_update_permanent') {
+    if (isHoursUpload(handlerName)) {
       // Only review files issued by this server's disk upload interceptor.
       const name=basename(file.filename);
       const source=join(process.cwd(),'uploads','temp',name);
@@ -574,8 +575,13 @@ export class TaskValidationService {
         throw new BadRequestException('Invalid schedule upload.');
       }
       try {
-        await this.hoursReview.save(taskTypeId, user, handlerName === 'schedule_update_dates' ? 'Single brand' : 'Weekly',
+        const reviewId = await this.hoursReview.save(taskTypeId, user, handlerName === 'schedule_update_dates' ? 'Single brand' : 'Weekly',
           file.originalname, await readFile(source));
+        // Persist the exact server-issued review reference via the existing
+        // opaque form value. Neither the user filename nor the time is a key.
+        const tempPath = reviewId + '.xlsx';
+        await rename(source, join(process.cwd(), 'uploads', 'temp', tempPath));
+        return { ...response, tempPath };
       } catch (error) {
         await unlink(source).catch(() => undefined);
         throw error;

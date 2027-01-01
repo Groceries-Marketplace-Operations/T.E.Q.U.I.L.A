@@ -2,8 +2,8 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { ExecutionType, StepFailureReason, StepStatus, TaskStatus } from '@prisma/client';
 import { readdirSync, statSync, unlinkSync, existsSync } from 'fs';
-import type { Dirent } from 'fs';
-import { readdir, rm, stat, unlink } from 'fs/promises';
+import type { Dirent, Stats } from 'fs';
+import { lstat, readdir, rm, unlink } from 'fs/promises';
 import { join } from 'path';
 import { PrismaService } from '../prisma/prisma.service';
 import { TaskEngineService } from '../tasks/task-engine.service';
@@ -11,9 +11,6 @@ import { WebhookSenderService } from '../webhooks/webhook-sender.service';
 
 const ERROR_LOGS_DIR = join(process.cwd(), 'uploads', 'errors');
 const ERROR_LOG_TTL_MS = 15 * 24 * 60 * 60 * 1000; // 15 days
-const TEMP_UPLOADS_DIR = join(process.cwd(), 'uploads', 'temp');
-const EXPORTS_DIR = join(process.cwd(), 'uploads', 'exports');
-const INTEGRATION_ARTIFACTS_DIR = join(process.cwd(), 'uploads', 'integrations');
 const TEMP_UPLOAD_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 const EXPORT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const INTEGRATION_ARTIFACT_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
@@ -216,20 +213,14 @@ export class SchedulerService {
     if (removed > 0) this.logger.log(`Purged ${removed} error log(s) older than 15 days`);
   }
 
-  // Keep generated artifacts bounded. Active file-integration executions are never removed.
+  // An old upload is eligible for cleanup only when no live task needs it.
   @Cron('17 * * * *')
   async purgeTemporaryArtifacts(nowOverride?: Date) {
     const now = nowOverride?.getTime() ?? Date.now();
-    const activeExecutions = await this.prisma.fileIntegrationExecution.findMany({
-      where: { status: { in: ['pending', 'running'] } },
-      select: { id: true },
-    });
-    const activeIds = new Set(activeExecutions.map(value => value.id));
-
     const [temporaryFiles, exportedFiles, integrationDirectories] = await Promise.all([
-      this.purgeFilesOlderThan(TEMP_UPLOADS_DIR, now - TEMP_UPLOAD_TTL_MS),
-      this.purgeFilesOlderThan(EXPORTS_DIR, now - EXPORT_TTL_MS),
-      this.purgeIntegrationArtifacts(now - INTEGRATION_ARTIFACT_TTL_MS, activeIds),
+      this.purgeArtifacts('temp', now - TEMP_UPLOAD_TTL_MS),
+      this.purgeArtifacts('exports', now - EXPORT_TTL_MS),
+      this.purgeArtifacts('integrations', now - INTEGRATION_ARTIFACT_TTL_MS),
     ]);
     const removed = temporaryFiles + exportedFiles + integrationDirectories;
     if (removed > 0) {
@@ -239,44 +230,69 @@ export class SchedulerService {
     }
   }
 
-  private async purgeFilesOlderThan(directory: string, cutoff: number) {
+  private async purgeArtifacts(folder: 'temp' | 'exports' | 'integrations', cutoff: number) {
+    const directory = join(process.cwd(), 'uploads', folder);
+    const directories = folder === 'integrations';
     let entries: Dirent[];
     try {
       entries = await readdir(directory, { withFileTypes: true });
     } catch {
       return 0;
     }
-    let removed = 0;
+    const candidates = new Map<string, Stats>();
     for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      const filePath = join(directory, entry.name);
+      if (directories ? !entry.isDirectory() : !entry.isFile()) continue;
       try {
-        if ((await stat(filePath)).mtimeMs < cutoff) {
-          await unlink(filePath);
-          removed++;
+        const info = await lstat(join(directory, entry.name));
+        if (info.mtimeMs < cutoff && (directories ? info.isDirectory() : info.isFile())) {
+          candidates.set(entry.name, info);
         }
       } catch { /* skip locked/missing files */ }
     }
-    return removed;
-  }
+    if (!candidates.size) return 0;
 
-  private async purgeIntegrationArtifacts(cutoff: number, activeIds: Set<string>) {
-    let entries: Dirent[];
+    // Query after the scan so that submissions made during the scan are visible.
+    // Only names observed on disk can become deletion targets.
     try {
-      entries = await readdir(INTEGRATION_ARTIFACTS_DIR, { withFileTypes: true });
+      if (folder === 'temp') {
+        const references = await this.prisma.formValue.findMany({
+          where: {
+            valor: { in: [...candidates.keys()] },
+            formField: { tipo: 'file' },
+            task: {
+              deletedAt: null,
+              status: { in: [TaskStatus.scheduled, TaskStatus.pending, TaskStatus.assigned,
+                TaskStatus.in_progress, TaskStatus.blocked] },
+            },
+          },
+          select: { valor: true },
+        });
+        for (const { valor } of references) if (valor) candidates.delete(valor);
+      } else if (folder === 'integrations') {
+        const active = await this.prisma.fileIntegrationExecution.findMany({
+          where: { status: { in: ['pending', 'running'] } },
+          select: { id: true },
+        });
+        for (const { id } of active) candidates.delete(id);
+      }
     } catch {
+      this.logger.warn(`Skipped ${folder} cleanup because active references could not be verified.`);
       return 0;
     }
+
     let removed = 0;
-    for (const entry of entries) {
-      if (!entry.isDirectory() || activeIds.has(entry.name)) continue;
-      const directory = join(INTEGRATION_ARTIFACTS_DIR, entry.name);
+    for (const [name, before] of candidates) {
+      const filePath = join(directory, name);
       try {
-        if ((await stat(directory)).mtimeMs < cutoff) {
-          await rm(directory, { recursive: true, force: true });
-          removed++;
-        }
-      } catch { /* skip active/locked directories */ }
+        // A worker may have restored or replaced the file while we checked references.
+        const current = await lstat(filePath);
+        if (current.dev !== before.dev || current.ino !== before.ino ||
+            current.mtimeMs !== before.mtimeMs || current.ctimeMs !== before.ctimeMs ||
+            current.size !== before.size || (directories ? !current.isDirectory() : !current.isFile())) continue;
+        if (directories) await rm(filePath, { recursive: true, force: true });
+        else await unlink(filePath);
+        removed++;
+      } catch { /* skip locked/missing artifacts */ }
     }
     return removed;
   }

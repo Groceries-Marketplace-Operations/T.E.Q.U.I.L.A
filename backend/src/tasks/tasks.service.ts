@@ -9,6 +9,8 @@ import type { HoursProgress } from './hours-recovery';
 import { CreateTaskDto } from './dto/create-task.dto';
 import { JwtUser } from '../auth/types/jwt-user.interface';
 import { TaskValidationService } from './task-validation.service';
+import { isHoursUpload, reserveScheduledUploads } from './scheduled-uploads';
+import { HoursReviewService } from './special-hours-review.service';
 import { SectionAccessService } from '../sections/section-access.service';
 import { StoreOnboardingLifecycleService } from '../store-onboarding/store-onboarding-lifecycle.service';
 import {
@@ -180,6 +182,7 @@ export class TasksService {
     private validation: TaskValidationService,
     private sectionAccess: SectionAccessService,
     @Optional() private storeOnboardingLifecycle?: StoreOnboardingLifecycleService,
+    private readonly hoursReview?: HoursReviewService,
   ) {}
 
   // ── Create task ───────────────────────────────────────────────────────────
@@ -250,8 +253,10 @@ export class TasksService {
       if (!categoryCount) throw new BadRequestException('Configure the brand menu categories before creating this task');
     }
 
+    const submission = await reserveScheduledUploads(dto, taskType.formFields,
+      taskType.stepDefinitions.some(step => isHoursUpload(step.handler?.name)), createdById, this.hoursReview);
     const taskResult = await this.prisma.$transaction(tx =>
-      this.persistTask(tx, taskType, dto, createdById, resolvedBrandId, resolvedShopIds),
+      this.persistTask(tx, taskType, submission, createdById, resolvedBrandId, resolvedShopIds),
     );
     const task = taskResult.created;
 
