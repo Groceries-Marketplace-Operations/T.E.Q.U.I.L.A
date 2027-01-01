@@ -393,13 +393,17 @@ test('weekly and single-brand special hours preserve the original only after a v
         {taskSubmissionPolicy:{findMany:async()=>[]},taskType:{findUnique:async()=>task}} as never,{} as never,{can:async()=>true} as never,
         {save:async(_type:string,_user:unknown,kind:string,_name:string,data:Buffer)=>{
           assert.equal(kind,weekly?'Weekly':'Single brand');saved.push(data);
+          return '1700000000000-' + (weekly ? '1' : '2') + filename.slice(1, -5);
         }} as never);
       const file={path,filename,originalname:'Schedule.xlsx'} as Express.Multer.File;
       const user={id:'creator',email:'creator@example.test'} as never;
       const accepted=await validation.validateUpload('type','field',file,user);
       assert.ok(accepted.canProceed,accepted.summary);
       assert.deepEqual(saved,[bytes]);
-      assert.deepEqual(await readFile(path),bytes);
+      assert.ok('tempPath' in accepted);
+      assert.equal(accepted.tempPath,'1700000000000-' + (weekly ? '1' : '2') + filename.slice(1));
+      await assert.rejects(readFile(path),{code:'ENOENT'});
+      assert.deepEqual(await readFile(join(folder,'uploads','temp',accepted.tempPath)),bytes);
       await writeFile(path,'invalid');
       assert.equal((await validation.validateUpload('type','field',file,user)).canProceed,false);
       assert.equal(saved.length,1);
